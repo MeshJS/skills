@@ -63,6 +63,8 @@ Order rules:
 Script spend:
 
 ```typescript
+import { mConStr0 } from '@meshsdk/core';
+
 const unsignedTx = await txBuilder
   .spendingPlutusScriptV3()
   .txIn(scriptUtxo.input.txHash, scriptUtxo.input.outputIndex, scriptUtxo.output.amount, scriptUtxo.output.address)
@@ -78,6 +80,8 @@ const unsignedTx = await txBuilder
 Plutus mint:
 
 ```typescript
+import { mConStr0, stringToHex } from '@meshsdk/core';
+
 const unsignedTx = await txBuilder
   .mintPlutusScriptV3()
   .mint('1', policyId, stringToHex('MeshToken'))
