@@ -1,17 +1,17 @@
 ---
 name: mesh-tx-builder-migration
-description: Use when migrating, converting, porting or upgrading Cardano transaction code from the deprecated fluent MeshTxBuilder (txIn, txOut, complete(), signTx, submitTx) to the new TxBuilder, or when writing new transaction code with TxBuilder parts (output, spend, mint, certificate). Covers old call to part mapping, the payer, build() or plan(), signing, and new errors. Includes recipes and troubleshooting.
+description: Use when migrating, converting, porting or upgrading existing Cardano transaction code from the deprecated fluent MeshTxBuilder (txIn, txOut, spendingPlutusScriptV3, mint, changeAddress, selectUtxosFrom, complete(), signTx, submitTx) to the new TxBuilder in @meshsdk/transaction or @meshsdk/core. Covers the old call to part mapping, the payer, build() or plan(), signing and submitting, old error messages to new TxError codes, and what behaves differently. Includes before and after recipes. For new transaction code, use mesh-transaction.
 license: Apache-2.0
 metadata:
   author: MeshJS
-  version: "1.0"
+  version: "2.0"
 ---
 
 # Mesh SDK Transaction Builder Migration Skill
 
 Move code from the deprecated `MeshTxBuilder` to `TxBuilder` from `@meshsdk/transaction`.
 
-The old builder still works. Move code when asked, or when you write new code. Leave `Transaction` and `MeshTxBuilderV2` code unchanged.
+The old builder still works in 2.0, marked `@deprecated`. Move code when asked. Leave `Transaction` and `MeshTxBuilderV2` code unchanged. New transaction code is the job of the `mesh-transaction` skill.
 
 ## Package Info
 
@@ -25,7 +25,7 @@ All new names come from `@meshsdk/core`. `@meshsdk/transaction` exports them too
 
 ## The Change
 
-The old builder is one fluent chain. The new builder takes a list of parts and a payer. The payer is a wallet, an address, or `{ changeAddress, utxos }`. It replaces `changeAddress` and `selectUtxosFrom`. A build without a payer is `MISSING_PAYER`.
+The old builder is one fluent chain. The new builder takes a list of parts and a payer. The payer is a wallet (a `MeshWallet` or `BrowserWallet`, or a CIP-30 api), an address, or `{ changeAddress, utxos }`. It replaces `changeAddress` and `selectUtxosFrom`. A build without a payer is `MISSING_PAYER`.
 
 The examples use these names, which your app defines: `txBuilder` (the old builder), `builder` (a `TxBuilder`), `wallet`, `utxos`, `changeAddress` and `recipient`.
 
@@ -83,7 +83,8 @@ Everything else is in [MAPPING.md](./MAPPING.md).
 - [MAPPING.md](./MAPPING.md) - Every old call and its new part or option
 - [PATTERNS.md](./PATTERNS.md) - Before and after recipes
 - [TROUBLESHOOTING.md](./TROUBLESHOOTING.md) - Errors a migrated build may throw, and what behaves differently
-- `node_modules/@meshsdk/transaction/README.md` - The full `TxBuilder` guide
+- The `mesh-transaction` skill - The full `TxBuilder` API, recipes and error reference
+- `node_modules/@meshsdk/transaction/README.md` - The package guide
 
 ## Key Concepts
 

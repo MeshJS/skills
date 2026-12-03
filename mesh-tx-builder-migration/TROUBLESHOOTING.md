@@ -220,7 +220,7 @@ A new build may pick other inputs, and both transactions could land.
 
 **Cause:** The provider does not return what the call needs. `plan()` needs block heights. `awaitInclusion()` of a Plutus transaction needs the validity flag. The plain `BlockfrostProvider` returns neither.
 
-**Solution:** For a straight port use `build()`, `sign()` and `submit()`. Those need neither. To use `plan()`, or to wait on a Plutus transaction, use the temporary `BlockfrostProvider` subclass in `node_modules/@meshsdk/transaction/README.md`.
+**Solution:** For a straight port use `build()`, `sign()` and `submit()`. Those need neither. To use `plan()`, or to wait on a Plutus transaction, use the temporary `BlockfrostProvider` subclass in `node_modules/@meshsdk/transaction/README.md` (also in the `mesh-transaction` skill's PATTERNS.md, "Blockfrost for Plans").
 
 `error.details.reason` is `'noTip'`, `'noSearch'`, `'noDepth'`, `'noValidity'` or `'unconfirmed'`. Only `'unconfirmed'` is retryable: call `run()` again after `error.retryAfterMs`.
 
