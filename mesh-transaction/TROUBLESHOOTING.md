@@ -1,652 +1,297 @@
 # Troubleshooting Guide
 
-Common errors and solutions when using `@meshsdk/transaction`.
+Errors and warnings of `TxBuilder`, what each one means, and what to do.
+
+The examples use `builder`, `wallet`, `recipient`, `parts` and `built` (a `BuiltTx`), which your app defines.
 
 ## Table of Contents
 
-- [Build Errors](#build-errors)
-- [Script Errors](#script-errors)
-- [Coin Selection Errors](#coin-selection-errors)
-- [Submission Errors](#submission-errors)
+- [Error Classes](#error-classes)
+- [Check a Code](#check-a-code)
+- [Which Errors a Retry Can Fix](#which-errors-a-retry-can-fix)
+- [Errors When Making a Part](#errors-when-making-a-part)
+- [Errors When Building](#errors-when-building)
+- [Errors When Signing and Submitting](#errors-when-signing-and-submitting)
+- [Errors From Waiting and Plans](#errors-from-waiting-and-plans)
+- [Build Warnings](#build-warnings)
 - [Common Mistakes](#common-mistakes)
+- [Ledger Errors on Submit](#ledger-errors-on-submit)
+- [Debug Checklist](#debug-checklist)
 
 ---
 
-## Build Errors
+## Error Classes
 
-### "Change address is not set"
+| Class | Thrown by |
+|-------|-----------|
+| `TxError` | The base. `TxError.is(error)` is true for any error of the package |
+| `TxPartError` | A part builder such as `output(...)`, at the line that made the part |
+| `TxBuildError` | `build()` and `plan()`: the parts cannot be built, or an option or argument is bad |
+| `TxPlanError` | Signing, submitting and waiting, on a `BuiltTx` or a `TxPlan`, and the plan store |
 
-**Error:**
-```
-Error: Change address is not set, utxo selection cannot be done without this
-```
-
-**Cause:** `complete()` requires a change address for coin selection.
-
-**Solution:**
-```typescript
-txBuilder
-  .txOut(...)
-  .changeAddress(yourWalletAddress)  // Add this
-  .selectUtxosFrom(utxos)
-  .complete();
-```
+Every error has `code` and `message`, and where they apply `part`, `label`, `details`, `cause` (such as the provider's error), `retryable` and `retryAfterMs`. A plan's `TxPlanError` also has `planId`, `status`, `step` and `txHash`.
 
 ---
 
-### "Transaction information is incomplete while no fetcher instance is provided"
+## Check a Code
 
-**Error:**
-```
-Error: Transaction information is incomplete while no fetcher instance is provided. Provide a `fetcher`.
-```
+Check the code, not the message. `TxError.is(error, 'CODE')` narrows the error and types `error.details`. Give several codes to match any of them. It also works on errors from another copy of the package.
 
-**Cause:** Input UTxOs are missing amount/address info and no fetcher is available to look them up.
-
-**Solutions:**
-
-1. **Provide complete input info:**
 ```typescript
-txBuilder.txIn(
-  txHash,
-  txIndex,
-  [{ unit: 'lovelace', quantity: '5000000' }],  // amount
-  'addr_test1...'  // address
-);
+import { output, TxError } from '@meshsdk/core';
+
+const built = await builder
+  .build(output({ address: recipient, value: { lovelace: 5_000_000n } }), { payer: wallet })
+  .catch((error) => {
+    if (TxError.is(error, 'INSUFFICIENT_FUNDS')) {
+      console.log(error.details.unit, error.details.missing);
+    } else if (TxError.is(error, 'EVALUATION_FAILED')) {
+      console.log(error.details.failures); // each failed part, with its label
+    }
+    throw error; // nothing was sent
+  });
 ```
 
-2. **Or provide a fetcher:**
-```typescript
-const txBuilder = new MeshTxBuilder({
-  fetcher: new BlockfrostProvider('api-key')
-});
-```
+Lists of codes, reasons and warnings can grow: keep a default branch.
 
 ---
 
-### "Only KeyHash address is supported for utxo selection"
+## Which Errors a Retry Can Fix
 
-**Error:**
-```
-Error: Only KeyHash address is supported for utxo selection
-```
+`error.retryable` is `true` when repeating the same call, no earlier than `error.retryAfterMs`, is safe and may pass. Only these are retryable:
 
-**Cause:** `selectUtxosFrom()` received UTxOs with script addresses.
+| Code | Repeat |
+|------|--------|
+| `SUBMIT_FAILED` | `submit()` on the same `BuiltTx` (`run()` for a plan). After `details.reason` `'unauthorized'`, fix the API key first |
+| `CONFIRM_TIMEOUT` | `awaitInclusion()` on the same `BuiltTx` (`run()` for a plan) |
+| `NOT_YET_VALID` | The call, after `retryAfterMs` |
+| `CANNOT_OBSERVE` with `reason` `'unconfirmed'` | The call, after `retryAfterMs` |
+| `STILL_LIVE` with `details.safeAfter` | `replan` or `add`, after `retryAfterMs` |
 
-**Solution:** Filter to only include pubkey-controlled UTxOs:
+Every other error needs a fix. Build errors are safe to fix and build again, because nothing was sent. After the build, **never build again to retry**: a new build may pick other inputs, and both transactions could land. Repeat the call on the same object.
+
 ```typescript
-const pubKeyUtxos = utxos.filter(utxo => {
-  // Only include UTxOs you can sign for
-  return !utxo.output.scriptRef && !utxo.output.dataHash;
-});
-txBuilder.selectUtxosFrom(pubKeyUtxos);
+import { TxError } from '@meshsdk/core';
+
+await built.sign();
+let sent = false;
+for (let tries = 1; ; tries++) {
+  try {
+    if (!sent) await built.submit();
+    sent = true;
+    await built.awaitInclusion();
+    break;
+  } catch (error) {
+    if (!TxError.is(error) || !error.retryable || tries === 3) throw error;
+    await new Promise((r) => setTimeout(r, error.retryAfterMs ?? 5_000));
+  }
+}
 ```
+
+`ABORTED` (from a `signal`): after `build()` or `plan()` nothing was sent; after `sign()` the signatures given stay; after `submit()` or `run()` the bytes may land, so call the same method again on the same object.
 
 ---
 
-### "Couldn't find value information for txHash#txIndex"
+## Errors When Making a Part
 
-**Error:**
-```
-Error: Couldn't find value information for abc123...#0
-```
+`TxPartError`, thrown at the part call. None has `details`.
 
-**Cause:** The fetcher couldn't find the specified UTxO on-chain.
-
-**Possible causes:**
-1. Wrong txHash or txIndex
-2. UTxO already spent
-3. Transaction not yet confirmed
-4. Wrong network
-
-**Solution:**
-```typescript
-// Verify UTxO exists
-const utxos = await provider.fetchUTxOs(txHash);
-console.log(utxos);  // Check if it exists and has correct index
-```
+| Code | Cause | Fix |
+|------|-------|-----|
+| `INVALID_VALUE` | An amount is a string or number, or a unit or policy is malformed | Use `bigint` (`5_000_000n`) and `policyId + assetNameHex` units |
+| `INVALID_ADDRESS` | An address does not parse, or is the wrong kind (a reward address as an output) | Use a valid address of the right kind |
+| `INVALID_OUT_REF` | A bad tx hash or output index, or UTxO text that is not CBOR | Fix the out ref |
+| `INVALID_SCRIPT` | A script does not parse, or a reference output holds no suitable script | Check the script and the output it names |
+| `INVALID_DATA` | Plutus data or a hash that does not parse, metadata text over 64 bytes, a validity bound given two ways or out of range | Use `message({ text })` for long text; give each bound one way |
+| `WITNESS_MISMATCH` | A key spend of a script output, or a script spend of a key output; a witness on a key credential; a script whose hash is not the credential | `spend.plutus` / `spend.native` for scripts, `spend.pubKey` for keys |
+| `DATUM_MISMATCH` | `datum` does not fit the output spent | Give the datum the output was locked with; leave `datum` out for an inline datum |
 
 ---
 
-## Script Errors
+## Errors When Building
 
-### "Script input does not contain datum information"
+`TxBuildError` from `build()` and `plan()`. Nothing was signed or sent. None is retryable.
 
-**Error:**
-```
-Error: queueInput: Script input does not contain datum information
-```
+### Setup and Options
 
-**Cause:** Plutus script inputs require datum but none was provided.
+| Code | Cause | Fix |
+|------|-------|-----|
+| `MISSING_PAYER` | No `payer` | Pass `{ payer: wallet }`, an address, or `{ changeAddress, utxos }` |
+| `MISSING_PARAMETER` | Parameters, cost models or deposits unknown. `details.parameter`: `'params'`, `'costModels'` or `'deposits'` | Give a `provider`, or `params` and `costModels`; give `deposits` (or `deposit` on the part) for DRep and proposal deposits |
+| `MISSING_FETCHER` | Something must be read and there is no provider | Give a `provider`, or pass UTxOs in full and `knownUtxos` |
+| `MISSING_EVALUATOR` | Execution units are needed and `evaluator: null` | Give an evaluator, or `exUnits` on every redeemer |
+| `NETWORK_MISMATCH` | An address, wallet, provider or transaction is on another network. `details.expected`, `details.found` | Use one network everywhere |
+| `INVALID_OPTION` | An option or argument is not accepted (`network: 'testnet'`, `signers: key`, a partial `params`). `details.option`, `details.allowed` | Use an accepted value; a key goes through `keySigner(key)` |
+| `PROVIDER_FAILED` | A provider read failed. `details.operation`, `error.cause` | Check the provider and API key |
+| `WALLET_FAILED` | Reading the payer from a wallet failed | Check the wallet (a `MeshWallet` needs `await wallet.init()`), or give `{ changeAddress, utxos }` |
+| `UNSUPPORTED_SERIALIZER` | The `serializer` has no `serializeTxPrototype` | Leave it out |
+| `INVALID_SELECTION` | `coinSelection` returned a non-candidate | Return candidates only |
+| `UNKNOWN_LABEL` | `outputOf` asked for a label no output has. `details.labels` | Use a label an `output` part has |
+| `NOT_SERIALIZABLE` | A redeemer function in a plan on a builder with a `store`, or `toJSON()` | Give the redeemer as data |
 
-**Solution:**
-```typescript
-txBuilder
-  .spendingPlutusScriptV3()
-  .txIn(txHash, txIndex)
-  .txInScript(scriptCbor)
-  .txInDatumValue(datum)  // Provide datum
-  // OR
-  .txInInlineDatumPresent()  // If UTxO has inline datum
-  .txInRedeemerValue(redeemer);
-```
+### Parts and Inputs
 
----
+| Code | Cause | Fix |
+|------|-------|-----|
+| `UNRESOLVED` | A part still leaves something open: a plan link outside a plan, an unknown guardrail. `details` lists the gaps | Give the missing data; use links only inside `plan()` |
+| `DUPLICATE_PART` | The same input, policy, reward account, voter or collateral twice, or a once-only part (`validity`, `message`, `donation`, `collateralReturn`) twice. `details.item` | One `mint` part per policy with every name in `assets`; one `vote` part per voter |
+| `UTXO_NOT_FOUND` | An out ref does not exist, could not be read, or is spent by a transaction of `after` | Pass the UTxO in full, or use `knownUtxos` |
+| `INVALID_REDEEMER` | A redeemer function threw, asked for an item the transaction lacks, or returned non-data. `details.reason` | Fix the function |
+| `INVALID_GUARD` | `guard.pubKey` with a hash of one of the transaction's scripts | Name a key hash |
+| `NATIVE_SCRIPT_UNREAD` | `fromCbor` only: a native script whose keys cannot be read. `details.reason` | Do not sign it |
 
-### "Script input does not contain redeemer information"
+### Funds, Fees and Size
 
-**Error:**
-```
-Error: queueInput: Script input does not contain redeemer information
-```
+| Code | Cause | Fix |
+|------|-------|-----|
+| `INSUFFICIENT_FUNDS` | The payer cannot pay outputs, deposits and fee. `details.unit`, `details.missing`, `details.required`, `details.available` | Fund the payer, loosen `canSelect`, or mint/burn only tokens the payer holds |
+| `INSUFFICIENT_COLLATERAL` | No collateral, or not enough. `details.required`, `details.available` | Fund the payer with an ada-only UTxO, or drop `topUpCollateral: false` |
+| `INVALID_COLLATERAL` | Collateral inputs cannot cover the total, or hold a token with `collateralReturn: false` | Give lovelace-only inputs |
+| `OUTPUT_BELOW_MIN_COIN` | An output holds less lovelace than required. `details.coin`, `details.minCoin` | Add lovelace, or leave `lovelace` out |
+| `VALUE_TOO_LARGE` | An output's value exceeds `maxValSize` | Spread the tokens over several outputs |
+| `TX_TOO_LARGE` | Over `maxTxSize`. `details.cause`: `'parts'`, `'referenceScripts'` or `'selection'` | Split parts into plan steps; for `'selection'`, give the same parts to `builder.plan()`, which consolidates |
+| `FEE_TOO_LOW` | The given `fee` is below the minimum. `details.minFee` | Drop `fee` or raise it. A given fee is never raised |
+| `FEE_NOT_CONVERGED` | Balancing did not settle | Rare: build again |
 
-**Cause:** Plutus script inputs require redeemer.
+### Scripts
 
-**Solution:**
-```typescript
-txBuilder
-  .spendingPlutusScriptV3()
-  .txIn(txHash, txIndex)
-  .txInScript(scriptCbor)
-  .txInDatumValue(datum)
-  .txInRedeemerValue(redeemer)  // Add this
-```
-
----
-
-### "Script input does not contain script information"
-
-**Error:**
-```
-Error: queueInput: Script input does not contain script information
-```
-
-**Cause:** Plutus script input missing the script itself.
-
-**Solution:**
-```typescript
-txBuilder
-  .spendingPlutusScriptV3()
-  .txIn(txHash, txIndex)
-  .txInScript(scriptCbor)  // Add inline script
-  // OR
-  .spendingTxInReference(refTxHash, refIndex, size, hash)  // Use reference script
-```
+| Code | Cause | Fix |
+|------|-------|-----|
+| `EVALUATION_FAILED` | A script failed, or a redeemer was not priced. `details.failures` names each part | Label your parts; check the datum, redeemer, validity interval and required signers against the script |
+| `EXUNITS_TOO_LOW` | Stated `exUnits` are below what the script needs. `details.needed`, `details.given` | Leave `exUnits` out |
+| `EXUNITS_EXCEEDED` | The scripts need more than a transaction may use | Spread them over plan steps |
+| `EVALUATION_NOT_CONVERGED` | Execution units did not settle | Rare: build again |
 
 ---
 
-### "Evaluate redeemers failed"
+## Errors When Signing and Submitting
 
-**Error:**
-```
-Error: Evaluate redeemers failed: <message>
-```
+`TxPlanError`, from a `BuiltTx` or a plan.
 
-**Causes:**
-1. Script validation failed (logic error in script)
-2. Wrong datum or redeemer format
-3. Missing required signer
-4. Time constraints not met
-
-**Debug steps:**
-
-1. **Check datum/redeemer format:**
-```typescript
-// Ensure correct format
-.txInDatumValue(datum, 'Mesh')  // or 'JSON' or 'CBOR'
-.txInRedeemerValue(redeemer, 'Mesh')
-```
-
-2. **Add required signers:**
-```typescript
-.requiredSignerHash(pubKeyHash)
-```
-
-3. **Check time constraints:**
-```typescript
-.invalidBefore(startSlot)
-.invalidHereafter(endSlot)
-```
-
-4. **Enable verbose logging:**
-```typescript
-const txBuilder = new MeshTxBuilder({
-  verbose: true,  // See detailed logs
-  // ...
-});
-```
+| Code | Cause | Fix |
+|------|-------|-----|
+| `SIGN_DECLINED` | The user declined. Nothing changed | Ask again on the same object, or drop it |
+| `SIGNER_FAILED` | The signer failed, timed out or changed account. `details.reason`: `'error'`, `'timeout'`, `'accountChanged'` | Connect again; after an account change, pass the new api as `signers` |
+| `MISSING_SIGNATURES` | A key has not signed, or nobody can sign. Nothing was sent. `details.missing` | Name more signers: `built.sign({ signers: [wallet, keySigner(key)] })`. A stake, DRep, pool or cold key is a common miss |
+| `INVALID_WITNESS` | A witness that does not decode or belongs to another body | Sign the transaction of this build |
+| `MISSING_SUBMITTER` | No submitter in the call, the builder or the provider. Nothing was sent | `built.submit({ submitter: wallet })`, or give the builder a `provider` |
+| `NOT_YET_VALID` | The lower bound is ahead of the tip. Nothing was sent | Call again after `retryAfterMs` |
+| `SUBMIT_FAILED` | The outcome is unknown: the bytes may have arrived. `details.reason`: `'unavailable'`, `'rateLimited'`, `'unauthorized'`, `'refused'`, `'unknown'` | `submit()` again on the same object, then `awaitInclusion()` |
+| `REJECTED` | The ledger refused it and the provider does not find it | Do not retry a `BuiltTx`. Look for it with `awaitInclusion()` before deciding it did not land |
 
 ---
 
-### "Tx evaluation failed" (Missing collateral)
+## Errors From Waiting and Plans
 
-**Cause:** Script transactions require collateral.
-
-**Solution:**
-```typescript
-txBuilder
-  .spendingPlutusScriptV3()
-  .txIn(...)
-  // ...
-  .txInCollateral(  // Add collateral
-    collateralUtxo.input.txHash,
-    collateralUtxo.input.outputIndex,
-    collateralUtxo.output.amount,
-    collateralUtxo.output.address
-  )
-```
-
-**Collateral requirements:**
-- Must be pure ADA (no native assets)
-- Usually 150% of estimated script execution cost
-- Typically 5 ADA is enough for most scripts
+| Code | Cause | Fix |
+|------|-------|-----|
+| `CONFIRM_TIMEOUT` | Not found in a block within `timeoutMs`. This does not mean "not paid" | `awaitInclusion()` or `run()` again |
+| `CANNOT_OBSERVE` | The provider cannot follow plans. `details.reason`: `'noTip'`, `'noSearch'`, `'noDepth'`, `'noValidity'`, `'unconfirmed'` | Use a provider with block heights and `validContract` (the `BlockfrostWithHeights` subclass in [PATTERNS.md](./PATTERNS.md#blockfrost-for-plans), or `TxEmulator`); for a single transaction use `build()` |
+| `EXPIRED` | A step's validity and margin passed and it is not on chain | `plan.replan({ id })` pays what is left |
+| `SCRIPT_FAILED` | A step landed with a failed script; its collateral was taken | Fix the parts; `replan({ id, steps })` |
+| `ORPHANED` | A step stands on a step that will not land | `replan` |
+| `INVALID_STATE` | The plan is stopped, replaced or final, or a Plutus step ends past the horizon (`pastHorizon`) | Make a new plan; for `pastHorizon`, shorten `ttlMs` (the horizon is 36 hours on mainnet and preprod) |
+| `STILL_LIVE` | An old transaction may still land beside a new step | With `safeAfter`, call again after `retryAfterMs` |
+| `MISSING_ID` | A plan on a builder with a `store` needs an `id` | Pass `id` |
+| `PLAN_EXISTS` | The `id` is recorded with other parts or options | `builder.resume(id)`, or repeat the same call. A new id pays again |
+| `PLAN_NOT_FOUND`, `MISSING_STORE` | No record under the id; `resume(id)` without a store | Check the id and the builder's `store` |
+| `VERSION_CONFLICT`, `STORE_FAILED` | Another writer changed the record; the store threw | Go on through `builder.resume(id)` |
 
 ---
 
-## Coin Selection Errors
+## Build Warnings
 
-### "Insufficient funds"
+A warning does not stop a build. `built.warnings` lists each with `code`, `message`, and `part` and `label` when it is about a part.
 
-**Error:**
-```
-InputSelectionError: Insufficient funds
-```
-
-**Causes:**
-1. Not enough ADA to cover outputs + fees
-2. Not enough native assets
-3. Min UTxO requirements not met
-
-**Solutions:**
-
-1. **Check your UTxOs:**
-```typescript
-const utxos = await provider.fetchAddressUTxOs(address);
-const totalAda = utxos.reduce((sum, u) => {
-  const lovelace = u.output.amount.find(a => a.unit === 'lovelace');
-  return sum + BigInt(lovelace?.quantity || 0);
-}, 0n);
-console.log('Total ADA:', totalAda / 1_000_000n);
-```
-
-2. **Ensure outputs meet min UTxO:**
-```typescript
-// Each output needs minimum ~1 ADA + more for assets
-.txOut(address, [
-  { unit: 'lovelace', quantity: '2000000' },  // 2 ADA minimum
-  { unit: tokenId, quantity: '100' }
-])
-```
-
-3. **Reduce number of outputs or consolidate UTxOs first**
-
----
-
-### "Token bundle size exceeds limit"
-
-**Error:**
-```
-Error: Token bundle size exceeds limit
-```
-
-**Cause:** Too many native assets in a single output.
-
-**Solution:** Split assets across multiple outputs:
-```typescript
-// Instead of one output with 50 tokens:
-.txOut(address, [
-  { unit: 'lovelace', quantity: '5000000' },
-  ...first25Tokens
-])
-.txOut(address, [
-  { unit: 'lovelace', quantity: '5000000' },
-  ...next25Tokens
-])
-```
-
----
-
-### "Max tx size exceeded"
-
-**Error:**
-```
-Error: Max tx size exceeded
-```
-
-**Causes:**
-1. Too many inputs/outputs
-2. Large inline datums
-3. Large scripts (use reference scripts instead)
-
-**Solutions:**
-
-1. **Use reference scripts:**
-```typescript
-// Instead of inline script
-.txInScript(largePlutusScript)
-
-// Use reference
-.spendingTxInReference(refTxHash, refIndex, scriptSize, scriptHash)
-```
-
-2. **Use datum hash instead of inline:**
-```typescript
-.txOutDatumHashValue(datum)  // Instead of inline
-```
-
-3. **Split into multiple transactions**
-
----
-
-## Submission Errors
-
-### "BadInputsUTxO"
-
-**Error:**
-```
-SubmitTxError: BadInputsUTxO
-```
-
-**Cause:** One or more inputs don't exist on-chain.
-
-**Possible reasons:**
-1. Transaction already submitted (inputs spent)
-2. Wrong network
-3. Transaction that created the UTxO not yet confirmed
-
-**Solution:** Wait for previous tx to confirm, or check network.
-
----
-
-### "ValueNotConservedUTxO"
-
-**Error:**
-```
-SubmitTxError: ValueNotConservedUTxO
-```
-
-**Cause:** Inputs don't equal outputs + fee (value conservation violated).
-
-**Usually indicates:**
-1. Missing mint operation
-2. Wrong fee calculation
-3. Bug in coin selection
-
-**Solution:** Use `complete()` which handles this automatically.
-
----
-
-### "FeeTooSmallUTxO"
-
-**Error:**
-```
-SubmitTxError: FeeTooSmallUTxO
-```
-
-**Cause:** Manually set fee is too low.
-
-**Solution:** Let `complete()` calculate fee, or increase manual fee:
-```typescript
-.setFee('300000')  // Increase fee
-```
-
----
-
-### "OutsideValidityIntervalUTxO"
-
-**Error:**
-```
-SubmitTxError: OutsideValidityIntervalUTxO
-```
-
-**Cause:** Current slot is outside the transaction's validity interval.
-
-**Solution:** Adjust validity interval:
-```typescript
-const currentSlot = await provider.fetchLatestSlot();
-txBuilder
-  .invalidBefore(currentSlot - 100)  // Buffer for propagation
-  .invalidHereafter(currentSlot + 3600)  // Valid for ~1 hour
-```
+| Code | What it says |
+|------|--------------|
+| `VALID_FROM_FUTURE` | The lower bound of validity starts after the local clock: nodes refuse it until then |
+| `COLLATERAL_FORFEITED` | Collateral and no collateral return: all of it is at stake if a script fails (`collateralReturn: false`) |
+| `COLLATERAL_RETURN_ELSEWHERE` | `fromCbor` only: a collateral input belongs to someone the return does not pay |
+| `FEE_ABOVE_MINIMUM` | The `fee` you gave is above the minimum |
+| `NEVER_EXPIRES` | A prebuilt plan step has no end of validity |
 
 ---
 
 ## Common Mistakes
 
-### Wrong Order of Method Calls
+### Amounts as Strings
 
-**Wrong:**
 ```typescript
-txBuilder
-  .txIn(hash, index)  // Too late - already a PubKey input
-  .spendingPlutusScriptV3()  // This won't work!
+import { output } from '@meshsdk/core';
+
+// Wrong: INVALID_VALUE at the part call
+// output({ address: recipient, value: { lovelace: '5000000' } })
+output({ address: recipient, value: { lovelace: 5_000_000n } });
 ```
 
-**Correct:**
+### JSON-Format Data Without Its Type
+
+`conStr0()`, `integer()` and `byteString()` make cardano-cli JSON (`{ constructor, fields }`). As bare `data` they are not Mesh `Data`. Wrap them:
+
 ```typescript
-txBuilder
-  .spendingPlutusScriptV3()  // FIRST - signals script input
-  .txIn(hash, index)          // THEN - add the input
+import { conStr0, integer, mConStr0, output } from '@meshsdk/core';
+
+output({
+  address: builder.scriptAddress(script),
+  value: { lovelace: 10_000_000n },
+  datum: { type: 'inline', data: { type: 'JSON', content: conStr0([integer(42)]) } },
+});
+const redeemer = { data: mConStr0([42]) }; // Mesh format needs no wrapper
 ```
 
-Same applies to `mintPlutusScriptV2()` before `mint()`, etc.
+### Rebuilding to Retry
+
+A failed `submit()` or `awaitInclusion()` is repeated on the same `BuiltTx`. A second `build()` may choose other inputs and pay twice.
+
+### Old Chain Habits
+
+| Old habit | `TxBuilder` |
+|-----------|-------------|
+| `changeAddress()`, `selectUtxosFrom()` | `{ payer }` |
+| `txInCollateral(...)` | nothing: collateral is automatic |
+| `spendingPlutusScriptV3()` before `txIn()` | `spend.plutus({ utxo, script: { code, version: 'V3' }, redeemer })` |
+| `txInInlineDatumPresent()` | nothing: the datum is read from the output |
+| `wallet.signTx()`, `wallet.submitTx()` | `built.sign()`, `built.submit()` |
+| `resolveSlotNo()` | `validity({ until: Date.now() + 3_600_000 })` |
+| `deserializePoolId(poolId)` | the bech32 pool id as it is |
+
+### Plans on the Plain BlockfrostProvider
+
+`plan()` throws `CANNOT_OBSERVE` before signing anything. Use `build()`, or the provider subclass in [PATTERNS.md](./PATTERNS.md#blockfrost-for-plans).
+
+### Releasing Goods at `included`
+
+A rollback can undo a block. Wait for `final`: `plan.run({ waitFor: 'final' })`.
+
+### A Wallet on the Wrong Network
+
+A `MeshWallet` with `networkId: 1` on a `preprod` builder is `NETWORK_MISMATCH`. Use `networkId: 0` for preprod and preview.
 
 ---
 
-### Forgetting to Complete
+## Ledger Errors on Submit
 
-**Wrong:**
-```typescript
-const tx = txBuilder
-  .txIn(...)
-  .txOut(...)
-  .changeAddress(...);  // Missing .complete()
-```
+The builder balances the transaction but does not check chain state: an unregistered stake key, an unknown pool or DRep, or an unknown governance action is refused by the node. The node's reason is in the error's `message` and `cause`.
 
-**Correct:**
-```typescript
-const tx = await txBuilder
-  .txIn(...)
-  .txOut(...)
-  .changeAddress(...)
-  .complete();  // Don't forget this!
-```
-
----
-
-### Mixing Sync and Async
-
-**Wrong:**
-```typescript
-const tx = txBuilder.complete();  // Missing await!
-```
-
-**Correct:**
-```typescript
-const tx = await txBuilder.complete();  // complete() is async
-// OR for sync (no balancing)
-const tx = txBuilder.completeSync();
-```
-
----
-
-### Not Resetting Builder
-
-**Issue:** Reusing builder without reset includes previous state.
-
-**Solution:**
-```typescript
-txBuilder.reset();  // Clear state before new transaction
-// Or create new instance
-const newTxBuilder = new MeshTxBuilder({ ... });
-```
-
----
-
-### Wrong Datum Type
-
-**Issue:** Script expects different datum format.
-
-**Check your script's datum type and match it:**
-```typescript
-import { mConStr0 } from '@meshsdk/common';
-
-// Mesh Data type: use "alternative", NOT "constructor"
-const datum = {
-  alternative: 0,  // ConstrPlutusData index
-  fields: [ownerPubKeyHash, deadline]
-};
-// Or: const datum = mConStr0([ownerPubKeyHash, deadline]);
-.txInDatumValue(datum)  // default type is "Mesh"
-```
-
----
-
-### Using "constructor" Instead of "alternative" (Datum Format Mix-Up)
-
-**Issue:** Transaction fails or produces wrong datum when using `{ constructor: 0, fields: [...] }` with the default Mesh data type.
-
-**Cause:** The Mesh SDK has THREE datum formats. The **default is `"Mesh"`**, which uses `alternative` — NOT `constructor`:
-
-| Format | Keyword | Field Values | Example |
-|--------|---------|-------------|---------|
-| `"Mesh"` (default) | `alternative` | Primitives directly | `{ alternative: 0, fields: [42, "hex"] }` |
-| `"JSON"` (cardano-cli) | `constructor` | Typed wrappers | `{ constructor: 0, fields: [{ int: 42 }, { bytes: "hex" }] }` |
-| `"CBOR"` | N/A | Hex string | `"d8799f182aff"` |
-
-**Wrong:**
-```typescript
-// WRONG - "constructor" with default Mesh type
-.txOutInlineDatumValue({ constructor: 0, fields: [{ int: 42 }] })
-```
-
-**Correct:**
-```typescript
-import { mConStr0 } from '@meshsdk/common';
-
-// Option 1: Mesh format with "alternative"
-.txOutInlineDatumValue({ alternative: 0, fields: [42] })
-
-// Option 2: Use Mesh helper
-.txOutInlineDatumValue(mConStr0([42]))
-
-// Option 3: If you MUST use "constructor", specify "JSON" type explicitly
-.txOutInlineDatumValue({ constructor: 0, fields: [{ int: 42 }] }, "JSON")
-```
-
----
-
-### Missing "JSON" Type Parameter for JSON-Format Datums
-
-**Issue:** Datum appears correct but script validation fails or datum doesn't match expected hash.
-
-**Cause:** Using JSON-format datum helpers (`conStr0()`, `integer()`, etc.) without specifying `"JSON"` as the type parameter. The default type is `"Mesh"`, which interprets the structure differently.
-
-**Wrong:**
-```typescript
-import { conStr0, integer } from '@meshsdk/common';
-
-const datum = conStr0([integer(42)]);
-.txOutInlineDatumValue(datum)  // BUG: defaults to "Mesh" type!
-```
-
-**Correct:**
-```typescript
-import { conStr0, integer } from '@meshsdk/common';
-
-const datum = conStr0([integer(42)]);
-.txOutInlineDatumValue(datum, "JSON")  // Must specify "JSON"
-```
-
-**Rule:** If you use `conStr0/conStr1/conStr2` or typed wrappers like `integer()`, `byteString()`, `pubKeyAddress()` — always pass `"JSON"` as the type parameter. If you use `mConStr0/mConStr1/mConStr2` with raw primitives — the default `"Mesh"` type is correct.
-
----
-
-### Using Wrong Helpers for Data Format
-
-**Issue:** Mixing JSON-format helpers with Mesh type parameter or vice versa.
-
-**Cause:** Two parallel helper systems exist in `@meshsdk/common`:
-
-| Helpers | Format | Type Param | Used For |
-|---------|--------|------------|----------|
-| `conStr0()`, `integer()`, `byteString()`, `pubKeyAddress()` | JSON | `"JSON"` | Datums (convention) |
-| `mConStr0()`, `mConStr1()`, raw primitives | Mesh | `"Mesh"` (default) | Redeemers (convention) |
-
-**Wrong combinations:**
-```typescript
-// WRONG: Mesh helper with "JSON" type
-.txOutInlineDatumValue(mConStr0([42]), "JSON")
-
-// WRONG: JSON helper with default "Mesh" type
-.txInRedeemerValue(conStr0([integer(42)]))
-```
-
-**Correct combinations:**
-```typescript
-// Datum: JSON helpers + "JSON" type
-.txOutInlineDatumValue(conStr0([integer(42)]), "JSON")
-
-// Redeemer: Mesh helpers + default type (omit or "Mesh")
-.txInRedeemerValue(mConStr0([42]))
-```
-
----
-
-### Using Empty String for Unused/Generic Redeemers
-
-**Issue:** Unsure what to pass as redeemer when the Aiken script uses `_redeemer: Data` (ignores the redeemer).
-
-**Cause:** Some scripts accept a generic `Data` type redeemer and don't validate it. Real MeshJS contracts use an empty string `""` for these.
-
-**Solution:**
-```typescript
-// When the script ignores the redeemer (e.g., _redeemer: Data)
-.txInRedeemerValue("")   // Empty string — valid for unused redeemers
-.mintRedeemerValue("")   // Also works for minting
-```
-
-**When to use each redeemer approach:**
-
-| Script Redeemer Type | What to Pass | Example |
-|---------------------|-------------|---------|
-| Named enum, no fields (e.g., `Cancel`, `Buy`) | `mConStr0([])`, `mConStr1([])` | `mConStr1([])` for 2nd variant |
-| Named enum with fields (e.g., `Update { price: Int }`) | `conStr0([integer(n)])` + `"JSON"` + `DEFAULT_REDEEMER_BUDGET` | Complex redeemer |
-| `_redeemer: Data` (unused/ignored) | `""` (empty string) | Script doesn't check it |
+| Ledger error | Usual cause |
+|--------------|-------------|
+| `BadInputsUTxO` | An input was already spent: two builds raced, or a transaction was rebuilt. Use `after`, or one build per payment |
+| `OutsideValidityIntervalUTxO` | The transaction expired, or its start has not come |
+| `ConwayWdrlNotDelegatedToDRep` | Withdrawal from a stake key that has not delegated its vote: add `certificate.voteDelegation` |
 
 ---
 
 ## Debug Checklist
 
-When transactions fail:
-
-1. **Enable verbose mode:**
+1. **Log the code and details:** `error.code`, `error.label`, `error.details`, `error.cause`.
+2. **Label your parts.** Errors repeat the label, and `EVALUATION_FAILED` names the failed part by it.
+3. **Read the result before signing:**
    ```typescript
-   new MeshTxBuilder({ verbose: true, ... })
+   console.log(built.fee, built.warnings, built.missing, built.outputs, built.collateral);
    ```
-
-2. **Check the built transaction:**
+4. **Trace the build:**
    ```typescript
-   const tx = await txBuilder.complete();
-   console.log(txBuilder.meshTxBuilderBody);
+   const traced = await builder.build(parts, { payer: wallet, trace: (event) => console.log(event) });
    ```
-
-3. **Verify UTxOs exist:**
-   ```typescript
-   const utxos = await provider.fetchUTxOs(txHash);
-   ```
-
-4. **Check wallet balance:**
-   ```typescript
-   const balance = await provider.fetchAddressUTxOs(address);
-   ```
-
-5. **Verify script hash matches:**
-   ```typescript
-   // Ensure you're spending to/from the correct script address
-   ```
-
-6. **Test on testnet first:**
-   ```typescript
-   // Use preview/preprod before mainnet
-   ```
+5. **Reproduce on the emulator.** `TxEmulator` runs the ledger rules locally: see [PATTERNS.md](./PATTERNS.md#testing-on-the-emulator).
