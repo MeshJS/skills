@@ -6,8 +6,8 @@ AI assistant skills for building on Cardano with [Mesh SDK](https://meshjs.dev).
 
 These are [Agent Skills](https://agentskills.io) that help AI coding assistants (Claude Code, Cursor, GitHub Copilot, Codex, and 37+ others) understand and work with Mesh SDK packages. When installed, your AI assistant gains deep knowledge of:
 
-- **Transaction building** - MeshTxBuilder API, patterns, troubleshooting
-- **Wallet integration** - Browser wallets, signing, CIP standards
+- **Transaction building** - `TxBuilder` (Mesh 2.0): parts, payer, plans, typed errors, emulator testing
+- **Wallet integration** - `BrowserWallet` and `MeshWallet`: CIP-30 browser wallets, server wallets, signing, CIP-8
 - **Low-level utilities** - Serialization, resolvers, Plutus data, CIP-8
 
 ## Why Use This?
@@ -19,7 +19,7 @@ Building on Cardano with Mesh SDK has a steep learning curve. These skills elimi
 | Must read extensive docs to understand API | AI assistant already knows the full API |
 | Trial-and-error for transaction patterns | Ask "build a transaction that sends 5 ADA" and get working code |
 | Debugging cryptic Cardano errors | Troubleshooting guides built into AI context |
-| Forgetting method order (e.g., `spendingPlutusScriptV2()` before `txIn()`) | AI knows the correct order |
+| Guessing which parts, payer and signers a transaction needs | AI knows the `TxBuilder` parts and how `build()`, `sign()` and `submit()` fit together |
 | Looking up CIP standards | AI understands CIP-30, CIP-8, etc. |
 
 **In practice**, instead of:
@@ -34,8 +34,8 @@ You just ask: *"Help me connect a browser wallet and send 10 ADA to this address
 
 | Skill | Package | Description |
 |-------|---------|-------------|
-| [mesh-transaction](./mesh-transaction/) | `@meshsdk/transaction` | Transaction building with MeshTxBuilder |
-| [mesh-tx-builder-migration](./mesh-tx-builder-migration/) | `@meshsdk/transaction` | Moving from MeshTxBuilder to TxBuilder |
+| [mesh-transaction](./mesh-transaction/) | `@meshsdk/transaction` | Transaction building with `TxBuilder` (Mesh 2.0) |
+| [mesh-tx-builder-migration](./mesh-tx-builder-migration/) | `@meshsdk/transaction` | Porting existing `MeshTxBuilder` code to `TxBuilder` |
 | [mesh-wallet](./mesh-wallet/) | `@meshsdk/wallet` | Browser & headless wallet integration |
 | [mesh-core-cst](./mesh-core-cst/) | `@meshsdk/core-cst` | Low-level serialization & utilities |
 
