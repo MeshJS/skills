@@ -1,15 +1,15 @@
 ---
 name: mesh-core-cst
-description: Use when working with low-level Cardano utilities via MeshJS core-cst package. Covers CBOR serialization and deserialization, Plutus data conversion, address resolution and parsing, CIP-8 message signing and verification, script parameterization with applyParamsToScript, native script hashing, and direct access to cardano-sdk types.
+description: Use when working with low-level Cardano utilities via the MeshJS @meshsdk/core-cst 2.0 package. Covers CBOR serialization and deserialization, Plutus data conversion (Mesh, JSON, CBOR), address resolution and parsing, key hash and script hash resolvers, CIP-8 message signing and verification (signData, checkSignature, generateNonce), script parameterization with applyParamsToScript, native script hashing, CardanoSDKSerializer, and direct access to cardano-sdk types.
 license: Apache-2.0
 metadata:
   author: MeshJS
-  version: "1.0"
+  version: "2.0"
 ---
 
 # Mesh SDK Core CST Skill
 
-AI-assisted low-level Cardano utilities using `@meshsdk/core-cst`.
+AI-assisted low-level Cardano utilities using `@meshsdk/core-cst@2.0.0` (the version `@meshsdk/core@2.0.0` depends on).
 
 ## Package Info
 
@@ -17,6 +17,8 @@ AI-assisted low-level Cardano utilities using `@meshsdk/core-cst`.
 npm install @meshsdk/core-cst
 # or
 npm install @meshsdk/core  # includes core-cst + transaction + wallet + provider
+# @meshsdk/core re-exports core-cst as the namespaces `core` and `cst`,
+# plus checkSignature, generateNonce, signData and applyParamsToScript at top level
 ```
 
 ## What is core-cst?
@@ -51,8 +53,9 @@ import {
   resolveEd25519KeyHash,
 } from '@meshsdk/core-cst';
 
-// Get data hash from Plutus data
-const hash = resolveDataHash({ constructor: 0, fields: [] });
+// Get data hash from Plutus data (Mesh Data by default; pass 'JSON' or 'CBOR' otherwise)
+const hash = resolveDataHash({ alternative: 0, fields: [] });
+const sameHash = resolveDataHash({ constructor: 0, fields: [] }, 'JSON');
 
 // Get payment key hash from address
 const keyHash = resolvePaymentKeyHash('addr_test1qp...');
@@ -67,15 +70,19 @@ const scriptAddr = resolvePlutusScriptAddress(
 );
 
 // Get tx hash from tx CBOR
+declare const txCborHex: string;
 const txHash = resolveTxHash(txCborHex);
 ```
 
 ### Message Signing (CIP-8)
 
 ```typescript
-import { signData, checkSignature } from '@meshsdk/core-cst';
+import { signData, checkSignature, type Signer } from '@meshsdk/core-cst';
 
-// Sign data
+// A signer is { address: Address, key: Ed25519PrivateKey }
+declare const signer: Signer;
+
+// Sign data: hex is signed as-is, other text is UTF-8 encoded first
 const signature = signData('Hello Cardano!', signer);
 // { key: 'a401...', signature: '845846...' }
 
@@ -92,15 +99,21 @@ const isValid = await checkSignature(
 ```typescript
 import { applyParamsToScript, normalizePlutusScript } from '@meshsdk/core-cst';
 
-// Apply parameters to parameterized script
-const appliedScript = applyParamsToScript(
+declare const rawScriptHex: string; // compiledCode from an Aiken blueprint
+
+// Apply parameters: Mesh Data by default
+const appliedScript = applyParamsToScript(rawScriptHex, [
+  { alternative: 0, fields: ['abc123'] },
+]);
+// Same parameter as cardano JSON
+const appliedJson = applyParamsToScript(
   rawScriptHex,
   [{ constructor: 0, fields: [{ bytes: 'abc123' }] }],
-  'Mesh'  // or 'JSON' or 'CBOR'
+  'JSON'
 );
 
 // Normalize script encoding
-const normalized = normalizePlutusScript(scriptHex, 'DoubleCBOR');
+const normalized = normalizePlutusScript(appliedScript, 'DoubleCBOR');
 ```
 
 ### Data Conversion
@@ -113,16 +126,18 @@ import {
   parseDatumCbor,
 } from '@meshsdk/core-cst';
 
-// Mesh Data → PlutusData
-const plutusData = toPlutusData({ constructor: 0, fields: ['hello', 42] });
+// Mesh Data → PlutusData (strings are hex bytes)
+const plutusData = toPlutusData({ alternative: 0, fields: ['68656c6c6f', 42] });
 
 // BuilderData → PlutusData (handles Mesh/JSON/CBOR)
-const data = fromBuilderToPlutusData({ type: 'Mesh', content: myData });
+const data = fromBuilderToPlutusData({ type: 'JSON', content: { int: 42 } });
 
 // PlutusData → JSON
 const json = fromPlutusDataToJson(plutusData);
 
-// Parse datum CBOR to JSON
+// Parse datum CBOR to cardano JSON
+type MyDatumType = { constructor: number; fields: { bytes: string }[] };
+declare const datumCborHex: string;
 const datum = parseDatumCbor<MyDatumType>(datumCborHex);
 ```
 
@@ -131,7 +146,7 @@ const datum = parseDatumCbor<MyDatumType>(datumCborHex);
 ```typescript
 import {
   deserializeBech32Address,
-  serialzeAddress,
+  serializeAddress,
   scriptHashToBech32,
   addrBech32ToPlutusDataHex,
 } from '@meshsdk/core-cst';
@@ -140,8 +155,11 @@ import {
 const { pubKeyHash, scriptHash, stakeCredentialHash } =
   deserializeBech32Address('addr_test1qp...');
 
+// Components back to bech32
+const rebuilt = serializeAddress({ pubKeyHash, stakeCredentialHash }, 0);
+
 // Script hash to bech32 address
-const addr = scriptHashToBech32(scriptHash, stakeKeyHash, 0);
+const addr = scriptHashToBech32(scriptHash, stakeCredentialHash, 0);
 
 // Address to Plutus data (for on-chain use)
 const addrPlutusHex = addrBech32ToPlutusDataHex('addr_test1qp...');
@@ -151,17 +169,22 @@ const addrPlutusHex = addrBech32ToPlutusDataHex('addr_test1qp...');
 
 ```typescript
 import { CardanoSDKSerializer } from '@meshsdk/core-cst';
+import type { Protocol, TransactionPrototype } from '@meshsdk/common';
+
+declare const protocolParams: Protocol;
+declare const txPrototype: TransactionPrototype;
+declare const privateKeyHex: string;
 
 const serializer = new CardanoSDKSerializer(protocolParams);
 
-// Serialize transaction body
-const txCbor = serializer.serializeTxBody(meshTxBuilderBody);
+// Serialize a transaction prototype (serializeTxBody of a MeshTxBuilderBody is deprecated in 2.0)
+const txCbor = serializer.serializeTxPrototype(txPrototype);
 
 // Add signing keys to transaction
 const signedTx = serializer.addSigningKeys(txCbor, [privateKeyHex]);
 
 // Serialize data
-const dataCbor = serializer.serializeData({ type: 'Mesh', content: myData });
+const dataCbor = serializer.serializeData({ type: 'Mesh', content: { alternative: 0, fields: [] } });
 
 // Serialize address from components
 const addr = serializer.serializeAddress({
@@ -176,9 +199,9 @@ const addr = serializer.serializeAddress({
 - [PATTERNS.md](./PATTERNS.md) - Common usage patterns
 - [TROUBLESHOOTING.md](./TROUBLESHOOTING.md) - Error solutions
 
-## Module Exports
+## Areas
 
-| Module | Purpose |
+| Area | Purpose |
 |--------|---------|
 | `resolvers` | Hash/address resolution functions |
 | `serializer` | CardanoSDKSerializer class |
@@ -189,7 +212,8 @@ const addr = serializer.serializeAddress({
 
 ## Important Notes
 
-1. **This is a low-level package** - Most users should use `@meshsdk/transaction` instead
-2. **Used internally by Mesh** - Powers MeshTxBuilder serialization
-3. **Requires understanding of Cardano primitives** - CBOR, Plutus data, addresses
-4. **Re-exports cardano-sdk** - Access via `Cardano`, `Serialization`, `Crypto` exports
+1. **This is a low-level package** - Most users should build with `TxBuilder` from `@meshsdk/transaction` (or `@meshsdk/core`) instead
+2. **Used internally by Mesh** - Powers `TxBuilder` and wallet serialization; `@meshsdk/core` re-exports it as `core` / `cst`
+3. **Mesh Data vs JSON** - Mesh Data constructors are `{ alternative, fields }` with hex strings for bytes; cardano JSON is `{ constructor, fields }` with `{ bytes }` / `{ int }`. Functions that take a `type` default to `'Mesh'`
+4. **Requires understanding of Cardano primitives** - CBOR, Plutus data, addresses
+5. **Re-exports cardano-sdk** - Access via `Cardano`, `Serialization`, `Crypto`, `CardanoSDK`, `CardanoSDKUtil` exports
