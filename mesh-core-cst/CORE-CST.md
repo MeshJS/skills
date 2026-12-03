@@ -1,6 +1,6 @@
 # Core CST API Reference
 
-Complete API documentation for `@meshsdk/core-cst`.
+Complete API documentation for `@meshsdk/core-cst@2.0.0`. Every function below is in the published 2.0.0 type definitions.
 
 ## Table of Contents
 
@@ -10,6 +10,7 @@ Complete API documentation for `@meshsdk/core-cst`.
 - [Plutus Tools](#plutus-tools)
 - [Data Utilities](#data-utilities)
 - [Address Utilities](#address-utilities)
+- [Other Exports](#other-exports)
 - [Re-exports](#re-exports)
 
 ---
@@ -31,8 +32,9 @@ function resolveDataHash(
 
 **Example:**
 ```typescript
-const hash = resolveDataHash({ constructor: 0, fields: [] });
+const hash = resolveDataHash({ alternative: 0, fields: [] }); // Mesh Data (default)
 // '923918e403bf43c34b4ef6b48eb2ee04babed17320d8d1b9ff9ad086e86f44ec'
+const same = resolveDataHash({ constructor: 0, fields: [] }, 'JSON');
 ```
 
 ---
@@ -235,9 +237,19 @@ class CardanoSDKSerializer {
 }
 ```
 
-### serializeTxBody
+### serializeTxPrototype
 
-Serialize a MeshTxBuilder body to CBOR.
+Serialize a `TransactionPrototype` (from `@meshsdk/common`) to CBOR. This replaces `serializeTxBody` in 2.0.
+
+```typescript
+serializeTxPrototype(txPrototype: TransactionPrototype): string
+```
+
+---
+
+### serializeTxBody (deprecated)
+
+Serialize a legacy `MeshTxBuilderBody` to CBOR. Deprecated in 2.0: use `serializeTxPrototype`; `TxBuilder` of `@meshsdk/transaction` builds the prototype from parts.
 
 ```typescript
 serializeTxBody(
@@ -248,9 +260,9 @@ serializeTxBody(
 
 ---
 
-### serializeTxBodyWithMockSignatures
+### serializeTxBodyWithMockSignatures (deprecated)
 
-Serialize with mock signatures for fee calculation.
+Serialize a `MeshTxBuilderBody` with placeholder witnesses, to size the signed transaction. Deprecated in 2.0: `minFee` of `@meshsdk/transaction` gives the minimum fee of a `TransactionPrototype` once signed.
 
 ```typescript
 serializeTxBodyWithMockSignatures(
@@ -271,7 +283,7 @@ addSigningKeys(txHex: string, signingKeys: string[]): string
 
 **Parameters:**
 - `txHex` - Transaction CBOR
-- `signingKeys` - Array of private key hex strings
+- `signingKeys` - Array of 32-byte Ed25519 private key hex strings (a `5820` CBOR prefix is stripped)
 
 ---
 
@@ -410,8 +422,8 @@ function signData(data: string, signer: Signer): DataSignature
 ```
 
 **Parameters:**
-- `data` - String to sign (plain text or hex)
-- `signer` - Object with `key` (Ed25519PrivateKey) and `address` (Address)
+- `data` - String to sign: a hex string is signed as-is, any other text is UTF-8 encoded first
+- `signer` - `Signer`: `{ address: Address; key: Ed25519PrivateKey }`
 
 **Returns:**
 ```typescript
@@ -452,24 +464,33 @@ Low-level COSE_Sign1 message builder.
 
 ```typescript
 class CoseSign1 {
-  static fromCbor(hex: string): CoseSign1
+  static fromCbor(cbor: string): CoseSign1
 
   getPayload(): Buffer | null
-  verifySignature(options: { publicKeyBuffer: Buffer }): boolean
-  createSigStructure(): Buffer
+  getAddress(): Buffer
+  getPublicKey(): Buffer
+  getSignature(): Buffer | undefined
+  verifySignature(options?: { externalAad?: Buffer; publicKeyBuffer?: Buffer }): boolean
+  createSigStructure(externalAad?: Buffer): Buffer
   buildMessage(signature: Buffer): Buffer
+  hashPayload(): void
 }
+
+function getPublicKeyFromCoseKey(cbor: string): Buffer
+function getCoseKeyFromPublicKey(cbor: string): Buffer
 ```
 
 ---
 
 ### generateNonce
 
-Generate a random nonce for signing.
+Generate a random nonce for signing, returned as hex.
 
 ```typescript
-function generateNonce(length?: number): string
+function generateNonce(label?: string, length?: number): string  // label '' , length 32 (1..2048)
 ```
+
+`label` is prepended to the random characters before hex encoding, e.g. `generateNonce('Sign in to MyApp: ')`.
 
 ---
 
@@ -483,17 +504,20 @@ Apply parameters to a parameterized Plutus script.
 function applyParamsToScript(
   rawScript: string,       // Script CBOR hex
   params: object[] | Data[],
-  type?: PlutusDataType    // 'Mesh' | 'JSON' | 'CBOR'
+  type?: PlutusDataType    // 'Mesh' (default) | 'JSON' | 'CBOR'
 ): string
 ```
 
 **Example:**
 ```typescript
-// Apply owner pubkey hash to a script
-const applied = applyParamsToScript(
+// Apply owner pubkey hash to a script (Mesh Data: a hex string is bytes)
+const applied = applyParamsToScript(parameterizedScriptHex, [ownerPubKeyHash]);
+
+// Same, as cardano JSON
+const appliedJson = applyParamsToScript(
   parameterizedScriptHex,
   [{ bytes: ownerPubKeyHash }],
-  'Mesh'
+  'JSON'
 );
 ```
 
@@ -641,12 +665,12 @@ interface DeserializedAddress {
 
 ---
 
-### serialzeAddress
+### serializeAddress
 
 Build bech32 address from components.
 
 ```typescript
-function serialzeAddress(
+function serializeAddress(
   deserializedAddress: Partial<DeserializedAddress>,
   networkId?: number
 ): string
@@ -719,6 +743,24 @@ Convert key hash to reward address.
 ```typescript
 function keyHashToRewardAddress(hash: string, networkId?: number): string
 ```
+
+---
+
+## Other Exports
+
+Also exported by 2.0.0 (see the package's `dist/index.d.ts` for signatures):
+
+| Area | Functions and classes |
+|------|-----------------------|
+| Addresses | `toAddress`, `toBaseAddress`, `toEnterpriseAddress`, `toRewardAddress`, `toCardanoAddress`, `addressToBech32`, `deserializeAddress`, `serializeAddressObj`, `buildBaseAddress`, `buildEnterpriseAddress`, `buildRewardAddress`, `v2ScriptToBech32`, `hexToBech32` |
+| Keys | `buildBip32PrivateKey`, `buildKeys`, `buildEd25519PrivateKeyFromSecretKey`, `buildScriptPubkey`, `buildDRepID`, `getDRepIds`, `clampScalar` |
+| Transactions | `deserializeTx`, `deserializeTxHash`, `getTransactionInputs`, `getTransactionOutputs`, `getTransactionValidityInterval`, `calculateFees`, `hashScriptData`, `computeAuxiliaryDataHash`, `CardanoSDKTxParser` |
+| Witnesses | `addVKeyWitnessesToTransaction`, `addVKeyWitnessSetToTransaction`, `withKeyWitnesses`, `withoutKeyWitnesses`, `withWitnessSet`, `vkeyWitnessSetFor` |
+| UTxOs and values | `toTxUnspentOutput`, `fromTxUnspentOutput`, `deserializeTxUnspentOutput`, `utxosToCborMap`, `cborMapToUtxos`, `toValue`, `fromValue`, `deserializeValue`, `mergeValue`, `subValue`, `negateValue` |
+| Scripts | `toNativeScript`, `fromNativeScript`, `deserializeNativeScript`, `deserializePlutusScript`, `toScriptRef`, `fromScriptRef`, `deserializeScriptRef`, `applyEncoding` |
+| Datums | `parseInlineDatum`, `deserializeDataHash`, `fromCardanoMetadatum` |
+| Evaluation | `OfflineEvaluator`, `OfflineEvaluatorScalus` |
+| Encoding | `bytesToHex`, `hexToBytes`, `utf8ToBytes`, `utf8ToHex`, `blake2b` |
 
 ---
 

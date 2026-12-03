@@ -219,6 +219,9 @@ Error: Unsupported Plutus version or invalid Plutus script bytes
 ```typescript
 import { applyParamsToScript } from '@meshsdk/core-cst';
 
+declare const rawScript: string;
+declare const params: object[];
+
 // Check script is double-CBOR encoded (standard format)
 // Script should start with 59 (CBOR byte string) or 82/83 (array)
 
@@ -241,18 +244,29 @@ const applied = applyParamsToScript(normalized, params, 'Mesh');
 Error: Script source not provided for plutus script mint
 ```
 
-**Cause:** Transaction building requires script but none was provided.
+**Cause:** A script mint, spend, withdrawal or certificate in a `MeshTxBuilderBody` has no script attached or referenced.
 
 **Solution:**
-This error comes from the serializer during transaction building. Ensure you provide script source:
+This error comes from `CardanoSDKSerializer.serializeTxBody`, the serializer of the deprecated `MeshTxBuilder` body. With `TxBuilder` (`@meshsdk/core` 2.0) the script is a required field of the part:
 
 ```typescript
-// When building with MeshTxBuilder
-txBuilder
-  .mint('1', policyId, tokenName)
-  .mintingScript(plutusScript.code)  // Provide script!
-  .mintRedeemerValue(redeemer)
+import { BlockfrostProvider, mint, TxBuilder } from '@meshsdk/core';
+
+declare const wallet: { getChangeAddress(): Promise<string> };
+declare const plutusScript: { code: string; version: 'V3' };
+
+const builder = new TxBuilder({ network: 'preprod', provider: new BlockfrostProvider('<key>') });
+const built = await builder.build(
+  mint.plutus({
+    script: plutusScript, // or { reference: { txHash, outputIndex } }
+    redeemer: { data: { alternative: 0, fields: [] } }, // exUnits left to evaluation
+    assets: { '4d657368546f6b656e': 1n }, // asset name hex -> quantity
+  }),
+  { payer: wallet },
+);
 ```
+
+With the legacy `MeshTxBuilder`, call `.mintPlutusScriptV3()`, `.mint(quantity, policyId, tokenNameHex)`, then `.mintingScript(code)` or `.mintTxInReference(...)`, then `.mintRedeemerValue(redeemer)`.
 
 ---
 
@@ -264,7 +278,10 @@ txBuilder
 
 **Solution:**
 ```typescript
-import { checkSignature, isHexString, stringToHex } from '@meshsdk/common';
+import { checkSignature } from '@meshsdk/core-cst';
+import { isHexString, stringToHex, type DataSignature } from '@meshsdk/common';
+
+declare const signature: DataSignature;
 
 // Ensure data format matches what was signed
 const originalData = 'Hello Cardano!';
@@ -291,6 +308,12 @@ console.log('Is hex?:', isHexString(originalData));
 **Solution:**
 ```typescript
 import { checkSignature } from '@meshsdk/core-cst';
+import type { DataSignature } from '@meshsdk/common';
+
+declare const data: string;
+declare const sig: DataSignature;
+declare const paymentAddress: string;
+declare const rewardAddress: string;
 
 // The address must match the signing key
 // For base addresses, either payment or stake key can sign
@@ -307,6 +330,8 @@ const isValid2 = await checkSignature(data, sig, rewardAddress);
 ---
 
 ## Serialization Errors
+
+These come from `CardanoSDKSerializer.serializeTxBody`, which serializes a `MeshTxBuilderBody` (the body of the legacy `MeshTxBuilder`, deprecated in 2.0). `TxBuilder` selects inputs itself and reports problems as `TxError` codes.
 
 ### "Error serializing inputs"
 
@@ -392,7 +417,7 @@ const hash = resolveDataHash({ bytes: '48656c6c6f' }, 'JSON');
 **Wrong:**
 ```typescript
 // Using mainnet address with testnet networkId
-const addr = serialzeAddress({
+const addr = serializeAddress({
   pubKeyHash: resolvePaymentKeyHash('addr1q...')  // Mainnet!
 }, 0);  // Testnet!
 ```
@@ -403,7 +428,7 @@ const addr = serialzeAddress({
 const address = 'addr_test1qp...';
 const networkId = address.includes('_test') ? 0 : 1;
 
-const newAddr = serialzeAddress(components, networkId);
+const newAddr = serializeAddress(components, networkId);
 ```
 
 ---
@@ -450,6 +475,8 @@ const script = { code: v2CompiledScript, version: 'V2' };
 ```typescript
 import { fromPlutusDataToJson, deserializePlutusData } from '@meshsdk/core-cst';
 
+declare const cborHex: string;
+
 // Decode and inspect datum
 const data = deserializePlutusData(cborHex);
 const json = fromPlutusDataToJson(data);
@@ -460,6 +487,8 @@ console.log(JSON.stringify(json, null, 2));
 
 ```typescript
 import { Serialization } from '@meshsdk/core-cst';
+
+declare const txHex: string;
 
 // Check if valid transaction CBOR
 try {
