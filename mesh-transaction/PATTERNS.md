@@ -1,674 +1,736 @@
 # Transaction Patterns
 
-Common transaction patterns and recipes for `@meshsdk/transaction`.
+Complete recipes with `TxBuilder`. Each one takes the safe path: a transaction is built once and a retry is the same call on the same object, a transaction from another party is read before you sign it, and transactions that depend on each other go through a plan or are chained with `after`.
+
+The examples use `builder` (`new TxBuilder({ network: 'preprod', provider })`), `provider`, `wallet` (a `MeshWallet` after `await wallet.init()`, or a `BrowserWallet`), `partnerWallet`, `changeAddress` (the wallet's address), `recipient`, `partner`, `unit` (policy id plus asset name in hex) and `script` (a Plutus script, `{ code, version }`), which your app defines.
 
 ## Table of Contents
 
-- [Basic Transactions](#basic-transactions)
-- [Script Transactions](#script-transactions)
-- [Minting](#minting)
-- [Staking](#staking)
-- [Governance (Conway)](#governance-conway)
-- [Advanced Patterns](#advanced-patterns)
+- [Payments](#payments)
+- [Tokens and NFTs](#tokens-and-nfts)
+- [Scripts](#scripts)
+- [Several Parties](#several-parties)
+- [Staking and Governance](#staking-and-governance)
+- [Plans](#plans)
+- [Servers](#servers)
+- [Offline](#offline)
+- [Testing on the Emulator](#testing-on-the-emulator)
 
 ---
 
-## Basic Transactions
+## Payments
 
-### Send ADA with Manual Inputs
+### Pay from a Browser Wallet
 
 ```typescript
-import { MeshTxBuilder } from '@meshsdk/transaction';
+import { BrowserWallet, output, TxError } from '@meshsdk/core';
 
-const txBuilder = new MeshTxBuilder();
-
-const unsignedTx = txBuilder
-  .txIn(
-    '2cb57168ee66b68bd04a0d595060b546edf30c04ae1031b883c9ac797967dd85',
-    0,
-    [{ unit: 'lovelace', quantity: '10000000' }],
-    'addr_test1qz...'
-  )
-  .txOut(
-    'addr_test1qp...',
-    [{ unit: 'lovelace', quantity: '5000000' }]
-  )
-  .changeAddress('addr_test1qz...')
-  .completeSync();
+const browserWallet = await BrowserWallet.enable('eternl'); // the wallet the user picked
+const built = await builder.build(
+  output({ address: recipient, value: { lovelace: 5_000_000n } }),
+  { payer: browserWallet },
+);
+try {
+  await built.sign(); // the wallet asks the user
+  await built.submit({ submitter: browserWallet }); // or leave it out: the provider sends
+} catch (error) {
+  if (!TxError.is(error, 'SIGN_DECLINED')) throw error;
+  // the user said no and nothing was sent: call sign() again on the same built, or drop it
+}
 ```
 
-### Send ADA with Auto Coin Selection
+A raw CIP-30 api from `window.cardano.<name>.enable()` also works as payer and signer. `canSubmit(api)` says whether it can submit.
+
+### Several Outputs, Tokens and Metadata
 
 ```typescript
-import { MeshTxBuilder, BlockfrostProvider } from '@meshsdk/core';
+import { message, metadata, output } from '@meshsdk/core';
 
-const provider = new BlockfrostProvider('your-api-key');
+const built = await builder.build(
+  [
+    output({ address: recipient, value: { lovelace: 2_000_000n, [unit]: 1n } }),
+    output({ address: partner, value: { [unit]: 1n } }), // no lovelace: the minimum is added
+    message({ text: 'Invoice-No: 1234567890' }), // label 674
+    metadata({ metadataLabel: 1234n, value: { order: '42' } }),
+  ],
+  { payer: wallet },
+);
+```
 
-const txBuilder = new MeshTxBuilder({
-  fetcher: provider,
-  submitter: provider,
-  evaluator: provider,
+### Pay Many Recipients in Batches
+
+```typescript
+import { output } from '@meshsdk/core';
+
+const size = 100; // outputs in one transaction
+const steps: Record<string, ReturnType<typeof output>[]> = {};
+for (let i = 0; i < payouts.length; i += size) {
+  steps[`batch-${i / size + 1}`] = payouts
+    .slice(i, i + size)
+    .map(({ address, lovelace }) => output({ address, value: { lovelace } }));
+}
+const payroll = await builder.plan(steps, {
+  payer: wallet,
+  ttlMs: (Object.keys(steps).length + 10) * 60_000, // one deadline for every batch
 });
-
-// Get wallet UTxOs
-const utxos = await provider.fetchAddressUTxOs(walletAddress);
-
-const unsignedTx = await txBuilder
-  .txOut('addr_test1qp...', [
-    { unit: 'lovelace', quantity: '5000000' }
-  ])
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-
-// Sign with wallet
-const signedTx = await wallet.signTx(unsignedTx);
-const txHash = await wallet.submitTx(signedTx);
+console.log(payroll.steps.length, payroll.fee);
+await payroll.run(); // a batch, a block, the next batch
 ```
 
-### Send Multiple Assets
+A plan has at most 32 steps. If a batch does not land, `payroll.replan({ id })` pays only what is left.
+
+### Send a Whole Wallet
 
 ```typescript
-const unsignedTx = await txBuilder
-  .txOut('addr_test1qp...', [
-    { unit: 'lovelace', quantity: '2000000' },
-    { unit: 'policyId' + 'assetNameHex', quantity: '100' }
-  ])
-  .txOut('addr_test1qr...', [
-    { unit: 'lovelace', quantity: '3000000' }
-  ])
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
+const built = await builder.build([], {
+  payer: wallet,
+  sendAllTo: newAddress, // every selectable UTxO, less the fee
+  canSelect: (candidate) => !candidate.script, // leave deployed reference scripts
+});
 ```
 
-### Add Metadata
+It moves UTxOs, not rewards: withdraw them first.
+
+### Chain Payments Without Waiting
 
 ```typescript
-const unsignedTx = await txBuilder
-  .txOut('addr_test1qp...', [{ unit: 'lovelace', quantity: '2000000' }])
-  .metadataValue(721, {
-    [policyId]: {
-      [assetName]: {
-        name: 'My NFT',
-        image: 'ipfs://...',
-        description: 'An awesome NFT'
-      }
-    }
-  })
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
+import { output, validity } from '@meshsdk/core';
+import type { BuiltTx } from '@meshsdk/core';
+
+const ends = validity({ until: Date.now() + 30 * 60_000 }); // build() sets no deadline
+const queue: BuiltTx[] = [];
+for (const [address, lovelace] of [[recipient, 5_000_000n], [partner, 2_000_000n]] as const) {
+  queue.push(
+    await builder.build([output({ address, value: { lovelace } }), ends], {
+      payer: wallet,
+      after: queue, // not the inputs of the earlier ones; their change is allowed
+    }),
+  );
+}
+for (const tx of queue) {
+  await tx.sign();
+  await tx.submit(); // in build order
+}
+await Promise.all(queue.map((tx) => tx.awaitInclusion()));
 ```
+
+Build one after another: builds started at once do not know about each other.
 
 ---
 
-## Script Transactions
+## Tokens and NFTs
 
-### Spend from Plutus Script (Inline Datum)
+### Mint an NFT Collection Under a Time-Locked Policy
 
 ```typescript
-import { mConStr0 } from '@meshsdk/common';
+import { deserializeAddress, metadata, mint, resolveNativeScriptHash, stringToHex, validity } from '@meshsdk/core';
+import type { NativeScript } from '@meshsdk/core';
 
-const unsignedTx = await txBuilder
-  // 1. Signal Plutus script version
-  //    Static: .spendingPlutusScriptV3()
-  //    Dynamic: .spendingPlutusScript("V3")
-  //    Both are equivalent — use whichever you prefer
-  .spendingPlutusScriptV3()
-  // 2. Add the script UTxO
-  .txIn(
-    scriptUtxo.input.txHash,
-    scriptUtxo.input.outputIndex,
-    scriptUtxo.output.amount,
-    scriptAddress
-  )
-  // 3. Provide the script
-  .txInScript(scriptCbor)
-  // 4. Signal inline datum is present
-  .txInInlineDatumPresent()
-  // 5. Provide redeemer (Mesh format — convention for redeemers)
-  .txInRedeemerValue(mConStr0([]))
-  // 6. Add collateral
-  .txInCollateral(
-    collateralUtxo.input.txHash,
-    collateralUtxo.input.outputIndex,
-    collateralUtxo.output.amount,
-    collateralUtxo.output.address
-  )
-  // 7. Add output and complete
-  .txOut(recipientAddress, [{ unit: 'lovelace', quantity: '5000000' }])
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
+const { pubKeyHash } = deserializeAddress(changeAddress);
+const closes = builder.slotAt(Date.now() + 3_600_000); // the policy closes in an hour
+const policy: NativeScript = {
+  type: 'all',
+  scripts: [
+    { type: 'sig', keyHash: pubKeyHash },
+    { type: 'before', slot: closes.toString() },
+  ],
+};
+const policyId = resolveNativeScriptHash(policy);
+
+const built = await builder.build(
+  [
+    mint.native({
+      script: policy,
+      assets: Object.fromEntries(items.map(({ name }) => [stringToHex(name), 1n])),
+    }),
+    metadata({
+      metadataLabel: 721n, // CIP-25
+      value: {
+        [policyId]: Object.fromEntries(
+          items.map(({ name, image }) => [name, { name, image, mediaType: 'image/png' }]),
+        ),
+      },
+    }),
+    validity({ invalidHereafter: closes }), // lands before the policy closes
+  ],
+  { payer: wallet },
+);
 ```
 
-### Spend from Plutus Script (Datum Hash)
+Each metadata text is at most 64 bytes: split a long one into a list of strings. A collection too large for one transaction (`TX_TOO_LARGE`) is one plan step per batch.
 
-When the UTxO was locked with `.txOutDatumHashValue()` (hash stored on-chain, not full datum), you must provide the full datum when spending:
-
-```typescript
-import { mConStr0 } from '@meshsdk/common';
-
-const datum = mConStr0([ownerPubKeyHash]);
-
-const unsignedTx = await txBuilder
-  .spendingPlutusScriptV3()
-  .txIn(scriptUtxo.input.txHash, scriptUtxo.input.outputIndex,
-        scriptUtxo.output.amount, scriptAddress)
-  .txInScript(scriptCbor)
-  .txInDatumValue(datum)  // Must provide full datum for datum-hash UTxOs
-  .txInRedeemerValue(mConStr0([]))
-  .txInCollateral(collateralHash, collateralIndex, collateralAmount, collateralAddr)
-  .requiredSignerHash(ownerPubKeyHash)
-  .txOut(recipientAddress, outputAmount)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-```
-
-### Spend with Unused Redeemer (Generic Data Type)
-
-When the Aiken contract uses `_redeemer: Data` (not validated), pass an empty string:
+### Mint a CIP-68 Token
 
 ```typescript
-const unsignedTx = await txBuilder
-  .spendingPlutusScriptV3()
-  .txIn(scriptUtxo.input.txHash, scriptUtxo.input.outputIndex,
-        scriptUtxo.output.amount, scriptAddress)
-  .txInScript(scriptCbor)
-  .spendingReferenceTxInInlineDatumPresent()
-  .spendingReferenceTxInRedeemerValue("")  // Empty string for unused redeemer
-  .txInCollateral(collateralHash, collateralIndex, collateralAmount, collateralAddr)
-  .txOut(recipientAddress, outputAmount)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-```
+import { CIP68_100, CIP68_222, mConStr0, metadataToCip68, mint, output, resolveScriptHash, stringToHex } from '@meshsdk/core';
 
-### Use Reference Script
+const nameHex = stringToHex('MyToken');
+const policyId = resolveScriptHash(policyCode, 'V3');
 
-```typescript
-const unsignedTx = await txBuilder
-  .spendingPlutusScriptV3()
-  .txIn(scriptUtxo.input.txHash, scriptUtxo.input.outputIndex)
-  // Reference script instead of inline
-  .spendingTxInReference(
-    refScriptUtxo.input.txHash,
-    refScriptUtxo.input.outputIndex,
-    scriptSize.toString(),  // Script size in bytes
-    scriptHash
-  )
-  // These alias methods are equivalent to txInInlineDatumPresent() / txInRedeemerValue()
-  .spendingReferenceTxInInlineDatumPresent()
-  .spendingReferenceTxInRedeemerValue(redeemer)
-  .txInCollateral(...)
-  .txOut(...)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-```
-
-### Lock Funds at Script Address
-
-Two approaches for datum construction — both are valid:
-
-**Mesh format (default type, simpler):**
-```typescript
-import { mConStr0 } from '@meshsdk/common';
-
-// Mesh format: "alternative" keyword, primitive values directly
-const datum = mConStr0([beneficiaryPubKeyHash, unlockTime]);
-// Equivalent to: { alternative: 0, fields: [beneficiaryPubKeyHash, unlockTime] }
-
-const unsignedTx = await txBuilder
-  .txOut(scriptAddress, [{ unit: 'lovelace', quantity: '10000000' }])
-  .txOutInlineDatumValue(datum)  // default type is "Mesh"
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-```
-
-**JSON format (convention from real contracts, typed wrappers):**
-```typescript
-import { conStr0, byteString, integer, pubKeyAddress } from '@meshsdk/common';
-
-// JSON format: "constructor" keyword, typed field wrappers
-const datum = conStr0([
-  pubKeyAddress(beneficiaryPkh),
-  integer(unlockTime),
-]);
-
-const unsignedTx = await txBuilder
-  .txOut(scriptAddress, [{ unit: 'lovelace', quantity: '10000000' }])
-  .txOutInlineDatumValue(datum, "JSON")  // MUST specify "JSON"
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-```
-
-See [AIKEN-MAPPING.md](./AIKEN-MAPPING.md) for complete Aiken type → datum/redeemer mapping.
-
----
-
-## Minting
-
-### Mint with Plutus Policy
-
-```typescript
-import { mConStr0 } from '@meshsdk/common';
-
-const policyId = 'abc123...';
-const assetName = '4d79546f6b656e';  // "MyToken" in hex
-
-const unsignedTx = await txBuilder
-  // 1. Signal Plutus minting (V3 for Conway, V2 for Babbage)
-  .mintPlutusScriptV3()
-  // 2. Add mint operation
-  .mint('1', policyId, assetName)
-  // 3. Provide minting policy
-  .mintingScript(policyScriptCbor)
-  // 4. Provide redeemer
-  .mintRedeemerValue(mConStr0([]))
-  // 5. Collateral for script execution
-  .txInCollateral(...)
-  // 6. Send minted token somewhere
-  .txOut(recipientAddress, [
-    { unit: 'lovelace', quantity: '2000000' },
-    { unit: policyId + assetName, quantity: '1' }
-  ])
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-```
-
-### Mint with Native Script
-
-```typescript
-// Native script - no redeemer needed
-const unsignedTx = await txBuilder
-  .mint('100', policyId, assetName)
-  .mintingScript(nativeScriptCbor)  // Native script CBOR
-  .txOut(recipientAddress, [
-    { unit: 'lovelace', quantity: '2000000' },
-    { unit: policyId + assetName, quantity: '100' }
-  ])
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
+const built = await builder.build(
+  [
+    mint.plutus({
+      script: { code: policyCode, version: 'V3' },
+      redeemer: { data: mConStr0([]) },
+      assets: { [CIP68_100(nameHex)]: 1n, [CIP68_222(nameHex)]: 1n }, // one part per policy
+    }),
+    output({
+      address: referenceAddress,
+      value: { [policyId + CIP68_100(nameHex)]: 1n }, // the reference token holds the metadata
+      datum: { type: 'inline', data: metadataToCip68({ name: 'MyToken', image: 'ipfs://...' }) },
+    }),
+    output({ address: recipient, value: { [policyId + CIP68_222(nameHex)]: 1n } }), // the user token
+  ],
+  { payer: wallet },
+);
 ```
 
 ### Burn Tokens
 
 ```typescript
-// Negative quantity = burn
-const unsignedTx = await txBuilder
-  .mintPlutusScriptV3()
-  .mint('-50', policyId, assetName)  // Burn 50 tokens
-  .mintingScript(policyScriptCbor)
-  .mintRedeemerValue(mConStr1([]))  // Burn action (constructor index 1)
-  .txInCollateral(...)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
+import { ForgeScript, mint, resolveScriptHash } from '@meshsdk/core';
+
+const forgingScript = ForgeScript.withOneSignature(changeAddress); // the policy that minted them
+const policyId = resolveScriptHash(forgingScript);
+const built = await builder.build(
+  mint.native({ script: forgingScript, assets: { [unit.slice(policyId.length)]: -5n } }),
+  { payer: wallet },
+);
 ```
 
-### Mint Multiple Assets (Same Policy)
-
-```typescript
-const unsignedTx = await txBuilder
-  .mintPlutusScriptV3()
-  .mint('1', policyId, 'TokenA')
-  .mintingScript(policyScriptCbor)
-  .mintRedeemerValue(mConStr0([]))
-  // Additional mints with same policy auto-group
-  .mintPlutusScriptV3()
-  .mint('5', policyId, 'TokenB')
-  .mintingScript(policyScriptCbor)
-  .mintRedeemerValue(mConStr0([]))  // Must be same redeemer for same policy
-  .txInCollateral(...)
-  .txOut(recipientAddress, [
-    { unit: 'lovelace', quantity: '2000000' },
-    { unit: policyId + 'TokenA', quantity: '1' },
-    { unit: policyId + 'TokenB', quantity: '5' }
-  ])
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-```
+The tokens must be in the payer's wallet, else `INSUFFICIENT_FUNDS`. A Plutus policy burns the same way, with a redeemer.
 
 ---
 
-## Staking
+## Scripts
 
-### Register and Delegate Stake
+### Lock, Then Spend
 
 ```typescript
-const unsignedTx = await txBuilder
-  // Register stake address (2 ADA deposit)
-  .registerStakeCertificate(stakeAddress)
-  // Delegate to pool
-  .delegateStakeCertificate(stakeAddress, poolId)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
+import { guard, mConStr0, output, spend } from '@meshsdk/core';
+
+const lock = await builder.build(
+  output({
+    address: builder.scriptAddress(script),
+    value: { lovelace: 10_000_000n },
+    datum: { type: 'inline', data: mConStr0([]) },
+  }),
+  { payer: wallet },
+);
+
+// Later: find the output with provider.fetchAddressUTxOs(address), or name it { txHash, outputIndex }
+const unlock = await builder.build(
+  [
+    spend.plutus({ utxo: scriptUtxo, script, redeemer: { data: mConStr0([]) }, label: 'unlock' }),
+    guard.pubKey({ address: changeAddress }), // for a script that checks a signer
+  ],
+  { payer: wallet },
+);
 ```
 
-### Withdraw Staking Rewards
+The datum is read from the output, collateral is picked from the payer, and execution units are evaluated. The unlocked assets go to the payer's change unless an `output` sends them elsewhere. For an output holding only a datum hash, add `datum: { data }` to `spend.plutus`.
+
+### Vest Until a Deadline
 
 ```typescript
-const rewards = await provider.fetchAccountInfo(stakeAddress);
-const rewardAmount = rewards.withdrawableAmount;
+import { guard, mConStr0, spend, validity } from '@meshsdk/core';
 
-const unsignedTx = await txBuilder
-  .withdrawal(stakeAddress, rewardAmount)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
+// The datum holds the deadline in POSIX ms; the script needs a lower bound after it
+const claim = await builder.build(
+  [
+    spend.plutus({ utxo: scriptUtxo, script, redeemer: { data: mConStr0([]) } }),
+    guard.pubKey({ address: partner }),
+    validity({ from: deadline + 1n }),
+  ],
+  { payer: partnerWallet },
+);
 ```
 
-### Withdraw with Script
+A lower bound ahead of the local clock is the warning `VALID_FROM_FUTURE`. In a plan, `run()` before the start throws `NOT_YET_VALID` with `retryAfterMs` and sends nothing.
+
+### Escrow With Two Outcomes
 
 ```typescript
-const unsignedTx = await txBuilder
-  .withdrawalPlutusScriptV3()
-  .withdrawal(scriptStakeAddress, rewardAmount)
-  .withdrawalScript(withdrawalScriptCbor)
-  .withdrawalRedeemerValue(redeemer)
-  .txInCollateral(...)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-```
+import { deserializeAddress, guard, mConStr0, mConStr1, output, spend } from '@meshsdk/core';
 
-### Deregister Stake (Reclaim Deposit)
+const buyer = deserializeAddress(changeAddress).pubKeyHash;
+const seller = deserializeAddress(partner).pubKeyHash;
+const price = 20_000_000n;
 
-```typescript
-const unsignedTx = await txBuilder
-  .deregisterStakeCertificate(stakeAddress)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-```
-
----
-
-## Governance (Conway)
-
-### Register as DRep
-
-```typescript
-const anchor = {
-  anchorUrl: 'https://example.com/drep-metadata.json',
-  anchorDataHash: 'abc123...'  // Hash of metadata file
-};
-
-const unsignedTx = await txBuilder
-  .drepRegistrationCertificate(
-    drepId,
-    anchor,
-    '500000000000'  // 500 ADA deposit
-  )
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-```
-
-### Vote on Governance Action
-
-```typescript
-const voter = {
-  type: 'DRep',
-  drepId: 'drep1...'
-};
-
-const govActionId = {
-  txHash: 'abc123...',
-  txIndex: 0
-};
-
-const votingProcedure = {
-  vote: 'Yes',
-  anchor: {
-    anchorUrl: 'https://example.com/rationale.json',
-    anchorDataHash: 'xyz789...'
-  }
-};
-
-const unsignedTx = await txBuilder
-  .vote(voter, govActionId, votingProcedure)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-```
-
-### Delegate Voting Power
-
-```typescript
-const drep = {
-  type: 'DRepId',
-  drepId: 'drep1...'
-};
-// Or: { type: 'AlwaysAbstain' }
-// Or: { type: 'AlwaysNoConfidence' }
-
-const unsignedTx = await txBuilder
-  .voteDelegationCertificate(drep, stakeAddress)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-```
-
----
-
-## Datum & Redeemer Construction
-
-### Convention from Real MeshJS Contracts (9 contracts studied)
-
-| Scenario | Format | Helpers | Type Param |
-|----------|--------|---------|------------|
-| **Datums** | JSON | `conStr0()` + `integer()`, `pubKeyAddress()`, etc. | `"JSON"` (explicit) |
-| **Redeemers (empty)** | Mesh | `mConStr0([])`, `mConStr1([])`, etc. | omit (default) |
-| **Redeemers (with fields)** | JSON | `conStr0()` + typed wrappers | `"JSON"`, `DEFAULT_REDEEMER_BUDGET` |
-| **Redeemers (unused)** | N/A | `""` (empty string) | omit |
-
-```typescript
-import {
-  // JSON helpers (datums & complex redeemers)
-  conStr0, conStr1, integer, byteString, pubKeyAddress,
-  // Mesh helpers (empty redeemers & simple datums)
-  mConStr0, mConStr1, mConStr2,
-  DEFAULT_REDEEMER_BUDGET,
-} from '@meshsdk/common';
-
-// Datum (JSON format) — typed wrappers + explicit "JSON" type
-const datum = conStr0([pubKeyAddress(ownerPkh), integer(deadline)]);
-txBuilder.txOutInlineDatumValue(datum, "JSON");
-
-// Redeemer - empty (Mesh format, default type)
-txBuilder.txInRedeemerValue(mConStr1([]));
-
-// Redeemer - with fields (JSON format, explicit type + budget)
-const complexRedeemer = conStr0([pubKeyAddress(recipientPkh), value(depositAmount)]);
-txBuilder.txInRedeemerValue(complexRedeemer, "JSON", DEFAULT_REDEEMER_BUDGET);
-
-// Redeemer - unused Data type (empty string)
-txBuilder.spendingReferenceTxInRedeemerValue("");
-```
-
-### Reading On-Chain Datum
-
-```typescript
-import { deserializeDatum, serializeAddressObj } from '@meshsdk/core';
-
-// Parse datum from UTxO's inline Plutus data
-const datum = deserializeDatum<MyDatumType>(utxo.output.plutusData!);
-
-// Access fields by index (matches Aiken record field order)
-const priceField = datum.fields[1].int;       // Integer
-const ownerField = datum.fields[0];           // Address object
-const hashField = datum.fields[2].bytes;      // ByteArray
-
-// Convert address object back to bech32
-const address = serializeAddressObj(datum.fields[0], networkId);
-```
-
-### Combined Spend + Mint in Same Transaction
-
-```typescript
-import { mConStr0, mConStr1 } from '@meshsdk/common';
-
-const tx = await txBuilder
-  // --- Spending part ---
-  .spendingPlutusScriptV3()
-  .txIn(scriptUtxo.input.txHash, scriptUtxo.input.outputIndex,
-        scriptUtxo.output.amount, scriptAddress)
-  .txInScript(spendingScriptCbor)
-  .txInInlineDatumPresent()
-  .txInRedeemerValue(mConStr0([]))  // spending redeemer
-
-  // --- Minting part ---
-  .mintPlutusScriptV3()
-  .mint('-1', burnPolicyId, burnAssetName)
-  .mintingScript(mintingPolicyCbor)
-  .mintRedeemerValue(mConStr1([]))  // burn redeemer
-
-  // --- Common ---
-  .txInCollateral(collateralHash, collateralIndex, collateralAmount, collateralAddr)
-  .txOut(recipientAddress, [{ unit: 'lovelace', quantity: '5000000' }])
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-```
-
----
-
-## Advanced Patterns
-
-### Multi-Signature Transaction
-
-```typescript
-const unsignedTx = await txBuilder
-  .txOut(recipientAddress, amount)
-  .requiredSignerHash(signer1PubKeyHash)
-  .requiredSignerHash(signer2PubKeyHash)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-
-// First signer signs partially
-const partialSig1 = await wallet1.signTx(unsignedTx, true);  // partial = true
-
-// Second signer signs
-const fullySigned = await wallet2.signTx(partialSig1, true);
-
-// Submit
-const txHash = await wallet1.submitTx(fullySigned);
-```
-
-### Offline Transaction Building
-
-```typescript
-import { OfflineFetcher, MeshTxBuilder } from '@meshsdk/core';
-
-const offlineFetcher = new OfflineFetcher('preprod');
-
-// Cache UTxOs for offline use
-offlineFetcher.cacheUtxos(cachedUtxos);
-
-const txBuilder = new MeshTxBuilder({
-  fetcher: offlineFetcher,
-  params: {
-    minFeeA: 44,
-    minFeeB: 155381,
-    coinsPerUtxoSize: 4310,
-    // ... other protocol params
-  }
+// Lock: the datum names both parties
+const lock = output({
+  address: builder.scriptAddress(script),
+  value: { lovelace: price },
+  datum: { type: 'inline', data: mConStr0([buyer, seller]) },
+  label: 'escrow',
 });
 
-const unsignedTx = await txBuilder
-  .txOut(recipientAddress, amount)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(cachedUtxos)
-  .complete();
+// Release (redeemer 0, buyer signs) or refund (redeemer 1, seller signs)
+const release = await builder.build(
+  [
+    spend.plutus({ utxo: scriptUtxo, script, redeemer: { data: mConStr0([]) } }),
+    output({ address: partner, value: { lovelace: price } }),
+    guard.pubKey({ keyHash: buyer }),
+  ],
+  { payer: wallet },
+);
+const refund = [
+  spend.plutus({ utxo: scriptUtxo, script, redeemer: { data: mConStr1([]) } }),
+  output({ address: changeAddress, value: { lovelace: price } }),
+  guard.pubKey({ keyHash: seller }),
+];
 ```
 
-### Chained Transactions
-
-Build transaction B that depends on output from transaction A (before A is on-chain):
+### Deploy a Script and Use It by Reference
 
 ```typescript
-// Build first transaction
-const txA = await txBuilder
-  .txOut(scriptAddress, [{ unit: 'lovelace', quantity: '5000000' }])
-  .txOutInlineDatumValue(datum)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
+import { mConStr0, output, outputOf, spend } from '@meshsdk/core';
 
-// Get txA hash (before submission)
-const txAHash = await wallet.signTx(txA);
-const txAId = // derive from signed tx
+const deploy = await builder.build(
+  output({ address: changeAddress, value: {}, scriptRef: script, label: 'code' }), // {}: the minimum
+  { payer: wallet },
+);
+await deploy.sign();
+await deploy.submit();
+const code = outputOf(deploy, 'code'); // keep this out ref
 
-// Build second transaction that spends from txA
-const txB = await new MeshTxBuilder({ fetcher, submitter, evaluator })
-  .chainTx(txAHash)  // Tell builder about pending tx
-  .spendingPlutusScriptV3()
-  .txIn(txAId, 0)  // Spend output from txA
-  .txInScript(scriptCbor)
-  .txInInlineDatumPresent()
-  .txInRedeemerValue(redeemer)
-  .inputForEvaluation({
-    input: { txHash: txAId, outputIndex: 0 },
-    output: { address: scriptAddress, amount: [...], ... }
-  })
-  .txInCollateral(...)
-  .txOut(recipientAddress, amount)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
+const use = await builder.build(
+  spend.plutus({ utxo: scriptUtxo, script: { reference: code }, redeemer: { data: mConStr0([]) } }),
+  { payer: wallet, canSelect: (candidate) => !candidate.script }, // never spend the holder
+);
 ```
 
-### Deploy Reference Script
+### Read an Oracle Output
 
 ```typescript
-const unsignedTx = await txBuilder
-  .txOut(
-    refScriptHolderAddress,
-    [{ unit: 'lovelace', quantity: '10000000' }]  // Min UTxO for script
-  )
-  .txOutReferenceScript(scriptCbor, 'V2')  // Attach script as reference
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
+import { mConStr0, referenceInput, spend } from '@meshsdk/core';
+
+const built = await builder.build(
+  [
+    spend.plutus({ utxo: scriptUtxo, script, redeemer: { data: mConStr0([]) } }),
+    referenceInput({ utxo: refUtxo }), // its datum is visible to the script; it stays where it is
+  ],
+  { payer: wallet },
+);
 ```
 
-### Time-Locked Transaction
+---
+
+## Several Parties
+
+### Share a Wallet With a Native Script (2 of 2)
 
 ```typescript
-const currentSlot = await provider.fetchLatestSlot();
-const lockUntilSlot = currentSlot + 3600;  // ~1 hour
+import { deserializeAddress, guard, output, spend } from '@meshsdk/core';
+import type { NativeScript } from '@meshsdk/core';
 
-const unsignedTx = await txBuilder
-  .invalidBefore(lockUntilSlot)  // Valid only after this slot
-  .txOut(recipientAddress, amount)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
+const keyOf = (address: string) => deserializeAddress(address).pubKeyHash;
+const shared: NativeScript = {
+  type: 'all', // for 2 of 3: { type: 'atLeast', required: 2, scripts }
+  scripts: [
+    { type: 'sig', keyHash: keyOf(changeAddress) },
+    { type: 'sig', keyHash: keyOf(partner) },
+  ],
+};
+const sharedAddress = builder.scriptAddress(shared);
+
+// Party one builds and signs its part
+const built = await builder.build(
+  [
+    spend.native({ utxo: sharedUtxo, script: shared }),
+    output({ address: recipient, value: { lovelace: 20_000_000n } }),
+    guard.pubKey({ address: partner }), // so that `missing` lists the other key
+  ],
+  { payer: sharedAddress }, // change goes back to the shared address
+);
+await built.sign({ signers: wallet });
+const forPartner = built.partialTx;
+
+// Party two reads it, checks it, signs and sends
+const received = await builder.fromCbor(forPartner);
+const onlyAgreed = received.outputs.every(({ address }) => address === sharedAddress || address === recipient);
+if (!onlyAgreed || received.fee > 1_000_000n) throw new Error('not the agreed spend: do not sign');
+await received.sign({ signers: partnerWallet });
+await received.submit();
 ```
 
-### Hydra L2 Transaction
+`missing` never lists a native script's keys: the script decides. A `guard.pubKey` makes the other key required.
+
+### Check a Partner's Transaction Before You Sign
 
 ```typescript
-const txBuilder = new MeshTxBuilder({
-  isHydra: true,  // Zero fees for Hydra
-  fetcher: hydraProvider,
-  submitter: hydraProvider,
+import { deserializeAddress } from '@meshsdk/core';
+
+const mine = deserializeAddress(changeAddress).pubKeyHash;
+const received = await builder.fromCbor(partnerTx); // its inputs come from your provider
+const net = new Map<string, bigint>();
+const ours = ({ address }: { address: string }) => {
+  try { return deserializeAddress(address).pubKeyHash === mine; } catch { return false; }
+};
+for (const [list, sign] of [[received.outputs, 1n], [received.inputs, -1n]] as const)
+  for (const { value } of list.filter(ours))
+    for (const [name, quantity] of Object.entries(value)) net.set(name, (net.get(name) ?? 0n) + sign * quantity);
+
+const agreed =
+  net.get(unit) === 1n && // you receive the token
+  (net.get('lovelace') ?? 0n) >= -20_000_000n && // for at most 20 ada
+  received.missing.every(({ keyHash }) => keyHash === mine) &&
+  received.collateral === undefined &&
+  received.warnings.length === 0;
+if (!agreed) throw new Error('not the agreed swap: do not sign');
+await received.sign({ signers: wallet }); // a transaction read from CBOR has no payer
+await received.submit();
+```
+
+Never take `knownUtxos` from the party that built the transaction.
+
+### Build Online, Sign on a Cold Machine
+
+```typescript
+import { keySigner, output, toMeshUtxo, TxBuilder } from '@meshsdk/core';
+
+// Online: the cold address pays; nothing is signed
+const built = await builder.build(
+  output({ address: recipient, value: { lovelace: 5_000_000n } }),
+  { payer: coldAddress },
+);
+const named = [...built.inputs, ...built.referenceInputs, ...(built.collateral?.inputs ?? [])];
+const toCold = JSON.stringify({ tx: built.tx, utxos: named.map(toMeshUtxo) });
+
+// Cold machine: the network alone, no provider
+const sent = JSON.parse(toCold);
+const cold = new TxBuilder({ network: 'preprod' });
+const received = await cold.fromCbor(sent.tx, { knownUtxos: sent.utxos });
+console.log(received.outputs, received.fee, received.missing); // read what you sign
+await received.sign({ signers: keySigner(coldKey) });
+const signed = received.partialTx;
+
+// Back online
+await built.addWitnesses(signed);
+await built.submit();
+```
+
+---
+
+## Staking and Governance
+
+### Register, Delegate and Delegate the Vote
+
+```typescript
+import { certificate } from '@meshsdk/core';
+
+const built = await builder.build(
+  [
+    certificate.stakeRegistration({ stake: rewardAddress }), // pays keyDeposit
+    certificate.stakeDelegation({ stake: rewardAddress, pool: poolId }),
+    certificate.voteDelegation({ stake: rewardAddress, drep: 'alwaysAbstain' }),
+  ],
+  { payer: wallet },
+);
+await built.sign(); // a MeshWallet signs with its stake key too
+await built.submit();
+```
+
+The ledger refuses a withdrawal from a stake key that has not delegated its vote, so delegate it. `certificate.stakeVoteRegistrationAndDelegation` does all three in one certificate.
+
+### Withdraw All Rewards, or Stop Staking
+
+```typescript
+import { certificate, withdrawal } from '@meshsdk/core';
+
+const { rewards } = await provider.fetchAccountInfo(rewardAddress);
+if (BigInt(rewards) > 0n) {
+  const built = await builder.build(withdrawal.pubKey({ rewardAddress, amount: 'all' }), { payer: wallet });
+}
+
+// Deregister: the balance must be empty, so withdraw in the same transaction
+const leave = await builder.build(
+  [
+    withdrawal.pubKey({ rewardAddress, amount: 'all' }),
+    certificate.stakeDeregistration({ stake: rewardAddress }), // refunds keyDeposit
+  ],
+  { payer: wallet },
+);
+```
+
+### Withdraw Through a Script Stake Credential
+
+```typescript
+import { certificate, mConStr0, withdrawal } from '@meshsdk/core';
+
+const redeemer = { data: mConStr0([]) };
+const built = await builder.build(
+  [
+    withdrawal.plutus({ script: stakeScript, redeemer, amount: 'all' }), // the script's own reward address
+    certificate.stakeDelegation({
+      stake: builder.rewardAddress(stakeScript),
+      pool: poolId,
+      witness: { plutus: stakeScript, redeemer },
+    }),
+  ],
+  { payer: wallet },
+);
+```
+
+`amount: 0n` runs the script without withdrawing (withdraw-zero), and works only while the balance is zero.
+
+### Register a Pool
+
+```typescript
+import { certificate, keySigner } from '@meshsdk/core';
+
+const built = await builder.build(
+  certificate.poolRegistration({
+    params: {
+      operator: operatorKeyHash,
+      vrfKeyHash,
+      pledge: '500000000', // lovelace as text
+      cost: '340000000',
+      margin: [3, 100],
+      owners: [ownerKeyHash],
+      rewardAddress,
+      relays: [{ type: 'SingleHostName', domainName: 'relay.example.com', port: 3001 }],
+      metadata: { URL: 'https://example.com/pool.json', hash: metadataHash },
+    },
+  }),
+  { payer: wallet }, // for an update: registeredPools: [operatorKeyHash]
+);
+await built.sign({ signers: [wallet, keySigner(operatorKey)] });
+```
+
+### Become a DRep and Vote
+
+```typescript
+import { certificate, TxBuilder, vote } from '@meshsdk/core';
+
+const govBuilder = new TxBuilder({
+  network: 'preprod',
+  provider,
+  deposits: { drepDeposit: 500_000_000n, govActionDeposit: 100_000_000_000n }, // your network's values
 });
-
-const unsignedTx = await txBuilder
-  .txOut(recipientAddress, amount)
-  .changeAddress(walletAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
+const drepPlan = await govBuilder.plan(
+  {
+    register: certificate.drepRegistration({ drep: drepId, anchor }),
+    vote: vote({
+      voter: { drep: drepId },
+      votes: [{ action: { txHash: actionTxHash, index: 0 }, vote: 'yes' }],
+    }),
+  },
+  { payer: wallet }, // a MeshWallet holds the DRep key; a browser wallet needs CIP-95
+);
+await drepPlan.run(); // register, a block, then vote
 ```
+
+---
+
+## Plans
+
+### Blockfrost for Plans
+
+`plan()` and `awaitInclusion()` of a Plutus transaction need block heights and the validity flag, which the plain `BlockfrostProvider` does not return (`CANNOT_OBSERVE`). Until it does, use this subclass:
+
+```typescript
+import { BlockfrostProvider } from '@meshsdk/core';
+import type { BlockInfo, TransactionInfo } from '@meshsdk/core';
+
+export class BlockfrostWithHeights extends BlockfrostProvider {
+  async fetchLatestBlock(): Promise<BlockInfo> {
+    const block = await super.fetchLatestBlock();
+    const { height } = await this.get(`blocks/${block.hash}`);
+    return { ...block, height };
+  }
+
+  async fetchTxInfo(hash: string): Promise<TransactionInfo> {
+    const info = await super.fetchTxInfo(hash);
+    const tx = await this.get(`txs/${hash}`);
+    return { ...info, blockHeight: tx.block_height, validContract: tx.valid_contract };
+  }
+}
+```
+
+`TxEmulator` works for plans as it is.
+
+### Handle a Step That Does Not Land
+
+```typescript
+import { output, TxError } from '@meshsdk/core';
+
+const order = await builder.plan(
+  {
+    a: output({ address: recipient, value: { lovelace: 5_000_000n } }),
+    b: output({ address: partner, value: { lovelace: 3_000_000n } }),
+  },
+  { id: 'order-7', payer: wallet },
+);
+try {
+  await order.run({ waitFor: 'final' });
+} catch (error) {
+  if (!TxError.is(error, 'EXPIRED', 'SCRIPT_FAILED', 'ORPHANED')) throw error;
+  console.log(error.step, order.landed.map((step) => step.name));
+}
+await order.refresh(); // one look at the chain
+if (order.live.length === 0 && order.status !== 'final') {
+  const next = await order.replan({ id: order.replacedBy ?? 'order-7:2' });
+  await next.run(); // pays what is left, once
+}
+```
+
+Never call `builder.plan(plan.rest)`: nothing keeps that plan apart from the old one. A plan is not atomic: read the status of each step.
+
+### Many Small UTxOs
+
+`build()` throws `TX_TOO_LARGE` with `details.cause` `'selection'` when the payer needs more inputs than one transaction holds. Give the same parts to `builder.plan()`: it puts `consolidate-1`, `consolidate-2`, ... steps before the payment. Read `plan.steps` and `plan.fee` before `run()`.
+
+---
+
+## Servers
+
+### Take a Payment Without Holding a Key
+
+```typescript
+import { memoryPlanStore, output, TxBuilder } from '@meshsdk/core';
+
+const server = new TxBuilder({ network: 'preprod', provider, store: memoryPlanStore() }); // your own store in production
+
+export async function startOrder(orderId: string, userAddress: string, lovelace: bigint) {
+  const order = await server.plan(output({ address: recipient, value: { lovelace } }), { id: orderId, payer: userAddress });
+  return { tx: order.step('main').tx }; // the browser signs with api.signTx(tx, true)
+}
+
+export async function payOrder(orderId: string, witnessSet: string) {
+  const order = await server.resume(orderId); // any instance
+  await order.addWitnesses(witnessSet);
+  await order.run({ waitFor: 'sent' });
+  return { txHash: order.step('main').txHash };
+}
+
+export async function isPaid(orderId: string) {
+  const order = await server.resume(orderId);
+  await order.refresh();
+  return order.status === 'final'; // ship now, never at included
+}
+```
+
+One id is one order: the same id with the same steps returns the recorded plan, and a new id pays again. A store must do compare-and-set: run `checkPlanStore(store)` once when you set one up.
+
+### Resume After a Crash
+
+```typescript
+const resumed = await builder.resume('payout-7', { payer: wallet }); // live objects are given again
+await resumed.run({ waitFor: 'final' }); // looks first; sends the same bytes if needed
+```
+
+A plan with a redeemer function cannot be recorded (`NOT_SERIALIZABLE`).
+
+---
+
+## Offline
+
+### Save and Restore a Built Transaction
+
+```typescript
+import { keySigner, output, TxBuilder } from '@meshsdk/core';
+
+const offline = new TxBuilder({ network: 'preprod', params, costModels });
+const built = await offline.build(
+  output({ address: recipient, value: { lovelace: 3_000_000n } }),
+  { payer: { changeAddress, utxos } },
+);
+await built.sign({ signers: keySigner(process.env.TREASURY_SKEY!) });
+const saved = JSON.stringify(built);
+
+// Later, in a process with a provider
+const online = new TxBuilder({ network: 'preprod', provider });
+const again = await online.restore(JSON.parse(saved));
+await again.submit();
+```
+
+A restored object has no payer: name the signers.
+
+---
+
+## Testing on the Emulator
+
+`TxEmulator` from `@meshsdk/tx-emulator` is a local ledger: a provider, submitter and evaluator whose clock moves only when the test moves it.
+
+### Set Up
+
+```typescript
+import { MeshWallet, output, TxBuilder } from '@meshsdk/core';
+import { TxEmulator } from '@meshsdk/tx-emulator';
+
+const emulator = await TxEmulator.create({ validator, network: 'preprod' });
+// No fetcher: the builder reads the wallet's UTxOs from the emulator
+const testWallet = new MeshWallet({ networkId: 0, key: { type: 'mnemonic', words } });
+await testWallet.init();
+const testAddress = await testWallet.getChangeAddress();
+emulator.fund(testAddress, { lovelace: 100_000_000n });
+
+const testBuilder = new TxBuilder({
+  network: 'preprod',
+  provider: emulator,
+  planDefaults: { expiryMarginMs: 0, confirmations: 0, pollMs: 10, resendMs: 10 }, // tests only
+});
+const built = await testBuilder.build(
+  output({ address: recipient, value: { lovelace: 5_000_000n } }),
+  { payer: testWallet },
+);
+await built.sign();
+await built.submit(); // the ledger checks and applies it
+console.log(emulator.utxos({ address: recipient }));
+```
+
+`validator` is a `TxValidator` of `@meshsdk/tx-emulator` (see its README).
+
+### Check, Move Time, Fork
+
+```typescript
+import { output, validity } from '@meshsdk/core';
+
+const later = await builder.build(
+  [output({ address: recipient, value: { lovelace: 3_000_000n } }), validity({ from: emulator.time + 3_600_000 })],
+  { payer: wallet },
+);
+await later.sign();
+const early = await emulator.simulate(later.signedTx!); // changes nothing
+emulator.advanceTo({ time: emulator.time + 3_700_000 });
+const late = await emulator.simulate(later.signedTx!);
+console.log(early.accepted, late.accepted); // false true
+
+const branch = emulator.fork(); // an independent copy of the ledger
+```
+
+### Test That a Script Refuses, and Expected Errors
+
+```typescript
+import { mConStr0, output, outputOf, spend } from '@meshsdk/core';
+
+const lock = await builder.plan(
+  output({
+    address: builder.scriptAddress(script),
+    value: { lovelace: 10_000_000n },
+    datum: { type: 'inline', data: mConStr0([]) },
+    label: 'vault',
+  }),
+  { payer: wallet },
+);
+await lock.run({ waitFor: 'final' });
+
+await expect(
+  builder.build(
+    spend.plutus({
+      utxo: outputOf(lock.step('main'), 'vault'),
+      script,
+      redeemer: { data: mConStr0([1]) }, // the wrong redeemer
+      label: 'unlock',
+    }),
+    { payer: wallet },
+  ),
+).rejects.toMatchObject({ code: 'EVALUATION_FAILED', label: 'unlock' });
+
+await expect(
+  builder.build(output({ address: recipient, value: { lovelace: 500_000_000n } }), { payer: wallet }),
+).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS', details: { unit: 'lovelace' } });
+```
+
+The builder runs scripts while it builds, so a refusing script fails the build and nothing is sent.

@@ -56,7 +56,7 @@ Every part takes an optional `label`. Errors repeat it.
 | `submitter` | `submitter` | Same. Without it the provider submits |
 | `evaluator: provider` | `evaluator: provider` | Not needed. The default is local. `null` turns evaluation off: give `exUnits` |
 | `serializer` | `serializer` | Leave it out. An own one needs `serializeTxPrototype` |
-| `params` (partial), `.protocolParams(p)` | `params` (a whole `Protocol`) | Read from the `provider`. With neither: `MISSING_PARAMETER` |
+| `params` (partial), `.protocolParams(p)` | `params` (a whole `Protocol`) | Read from the `provider`. With neither: `MISSING_PARAMETER`. A partial object is `INVALID_OPTION`: the old builder filled gaps with built-in values |
 | `.setNetwork('preprod')` | `network: 'preprod'` | A constructor option, not a call |
 | `.setCostModels(m)` | `costModels` | `number[][]`, V1 first. Else read from the provider |
 | `isHydra: true` | `params` of the head, or the head's provider | No flag |
@@ -159,6 +159,8 @@ A key spend of a script-locked output, or the reverse, is `WITNESS_MISMATCH`.
 | `.withdrawal(a, c).withdrawalScript(nativeCbor)` | `withdrawal.native({ rewardAddress?, amount, script })` | |
 | `.withdrawalTxInReference(...)` | `script: { reference }` on `withdrawal.plutus` or `.native` | |
 
+A script's stake credential must be registered before it withdraws: `certificate.stakeRegistration` with a V3 `witness`, or the deprecated `certificate.legacyStakeRegistration` for a V1 or V2 script.
+
 ---
 
 ## Certificates
@@ -199,6 +201,8 @@ A key spend of a script-locked output, or the reverse, is `WITNESS_MISMATCH`.
 | `.proposalScript(...)`, `.proposalTxInReference(...)`, `.proposalRedeemerValue(...)` | `guardrail: { native } \| { plutus, redeemer }`, `policyHash?` | Only on `treasuryWithdrawals` and `parameterChange` |
 
 `deposit` on a proposal defaults to `govActionDeposit` from the builder's `deposits` option.
+
+Leave `guardrail` out of `treasuryWithdrawals` and `parameterChange` and the build adds the constitution's guardrail script, which `MeshTxBuilder` never did. `guardrail: null` builds without one. A constitution naming a guardrail Mesh does not hold is `UNRESOLVED`: pass the script as `guardrail`.
 
 A DRep key vote is signed by a `MeshWallet`, or by a browser wallet connected with the CIP-95 extension.
 
