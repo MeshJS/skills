@@ -4,6 +4,8 @@ Skill for moving code from the deprecated `MeshTxBuilder` to `TxBuilder` in `@me
 
 Part of [@meshsdk/ai-skills](../README.md).
 
+For new transaction code, use the [mesh-transaction](../mesh-transaction/) skill.
+
 ## Coverage
 
 - Mapping of every old call to a part or an option

@@ -37,21 +37,21 @@ if (components.pubKeyHash) {
 ### Build Address from Hashes
 
 ```typescript
-import { serialzeAddress } from '@meshsdk/core-cst';
+import { serializeAddress } from '@meshsdk/core-cst';
 
 // Base address (payment + stake)
-const baseAddress = serialzeAddress({
+const baseAddress = serializeAddress({
   pubKeyHash: 'abc123...',
   stakeCredentialHash: 'def456...',
 }, 0);  // 0 = testnet
 
 // Enterprise address (payment only)
-const enterpriseAddress = serialzeAddress({
+const enterpriseAddress = serializeAddress({
   pubKeyHash: 'abc123...',
 }, 0);
 
 // Script address
-const scriptAddress = serialzeAddress({
+const scriptAddress = serializeAddress({
   scriptHash: 'abc123...',
   stakeCredentialHash: 'def456...',
 }, 0);
@@ -211,14 +211,13 @@ import { applyParamsToScript } from '@meshsdk/core-cst';
 // Original parameterized script (from Aiken/Plutus compilation)
 const parameterizedScript = '59010100...';
 
-// Apply single parameter
+// Apply a single parameter, as Mesh Data (the default type): a hex string is bytes
 const script1 = applyParamsToScript(
   parameterizedScript,
-  [{ bytes: 'abc123def456...' }],  // Owner pubkey hash
-  'Mesh'
+  ['abc123def456...'],  // Owner pubkey hash
 );
 
-// Apply multiple parameters
+// Apply multiple parameters, as cardano JSON
 const script2 = applyParamsToScript(
   parameterizedScript,
   [
@@ -226,7 +225,7 @@ const script2 = applyParamsToScript(
     { int: 1000000 },        // Min amount
     { constructor: 0, fields: [] },  // Config
   ],
-  'Mesh'
+  'JSON'
 );
 ```
 
@@ -274,14 +273,16 @@ const nativeRefCbor = resolveScriptRef({
   keyHash: 'abc123...',
 });
 
-// Use in transaction output
-// txBuilder.txOut(address, amount).txOutReferenceScript(plutusRefCbor)
+// With TxBuilder (@meshsdk/core 2.0), give the script itself, not its CBOR:
+// output({ address, value: { lovelace: 20_000_000n }, scriptRef: { code: '59010100...', version: 'V2' } })
 ```
 
 ### Normalize Script Encoding
 
 ```typescript
 import { normalizePlutusScript } from '@meshsdk/core-cst';
+
+declare const scriptHex: string;
 
 // From any encoding to double-CBOR (standard on-chain format)
 const normalized = normalizePlutusScript(scriptHex, 'DoubleCBOR');
@@ -331,12 +332,14 @@ if (isValidWithAddr) {
 ```typescript
 import { checkSignature, generateNonce } from '@meshsdk/core-cst';
 
-// Server: Generate challenge
-const nonce = generateNonce(32);
+const usedNonces = new Set<string>(); // use a database in production
+
+// Server: Generate challenge (generateNonce(label?, length = 32) returns hex)
+const nonce = generateNonce();
 const challenge = `Sign in to MyApp\nNonce: ${nonce}\nTime: ${Date.now()}`;
 
-// Client: Sign with wallet
-// const sig = await wallet.signData(address, challenge);
+// Client: Sign with wallet (@meshsdk/wallet 2.0: payload first)
+// const sig = await wallet.signData(challenge, address);
 
 // Server: Verify signature
 async function verifyLogin(
@@ -384,11 +387,16 @@ const txHash = resolveTxHash(signedTxCbor);
 
 ```typescript
 import { CardanoSDKSerializer } from '@meshsdk/core-cst';
+import type { TransactionPrototype } from '@meshsdk/common';
+
+declare const txPrototype: TransactionPrototype;
+declare const privateKeyHex: string;
 
 const serializer = new CardanoSDKSerializer();
 
-// Serialize MeshTxBuilder body to CBOR
-const txCbor = serializer.serializeTxBody(meshTxBuilderBody);
+// Serialize a transaction prototype to CBOR
+// (serializeTxBody(meshTxBuilderBody) still exists but is deprecated in 2.0)
+const txCbor = serializer.serializeTxPrototype(txPrototype);
 
 // Add signatures
 const signedTx = serializer.addSigningKeys(txCbor, [

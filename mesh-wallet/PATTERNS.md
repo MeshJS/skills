@@ -1,433 +1,417 @@
 # Wallet Patterns
 
-Common wallet patterns and recipes for `@meshsdk/wallet`.
+Recipes for `@meshsdk/wallet@2.0.0` with `TxBuilder` from `@meshsdk/core@2.0.0`.
 
 ## Table of Contents
 
 - [Browser Wallet](#browser-wallet)
-- [Headless Wallet](#headless-wallet)
-- [Signing Patterns](#signing-patterns)
-- [Integration Patterns](#integration-patterns)
+  - [List and Connect](#list-and-connect)
+  - [Show Wallet Info](#show-wallet-info)
+  - [Connect and Send ADA](#connect-and-send-ada)
+  - [Raw CIP-30 Data](#raw-cip-30-data)
+- [Prove Wallet Ownership (CIP-8)](#prove-wallet-ownership-cip-8)
+- [Server Wallet](#server-wallet)
+  - [From a Mnemonic, Sending a Payment](#from-a-mnemonic-sending-a-payment)
+  - [From cardano-cli Keys or a Root Key](#from-cardano-cli-keys-or-a-root-key)
+  - [Read-Only Wallet](#read-only-wallet)
+  - [Generate a New Wallet](#generate-a-new-wallet)
+  - [Several Accounts from One Mnemonic](#several-accounts-from-one-mnemonic)
+- [Enterprise Address](#enterprise-address)
+- [Multi-Signature Witnesses](#multi-signature-witnesses)
+- [React](#react)
 
 ---
 
 ## Browser Wallet
 
-### List and Connect to Wallet
+### List and Connect
 
 ```typescript
-import { MeshCardanoBrowserWallet } from '@meshsdk/wallet';
+import { BrowserWallet } from "@meshsdk/wallet";
 
-// Get installed wallets
-const installedWallets = MeshCardanoBrowserWallet.getInstalledWallets();
-console.log('Available wallets:', installedWallets.map(w => w.name));
-
-// Let user choose, then connect
-const walletName = 'eternl';  // From user selection
-const wallet = await MeshCardanoBrowserWallet.enable(walletName);
-
-// Check network
-const networkId = await wallet.getNetworkId();
-console.log('Network:', networkId === 0 ? 'Testnet' : 'Mainnet');
+export async function connect(preferred = "eternl"): Promise<BrowserWallet> {
+  if (typeof window === "undefined") {
+    throw new Error("BrowserWallet needs a browser");
+  }
+  const installed = await BrowserWallet.getAvailableWallets();
+  if (installed.length === 0) {
+    throw new Error("No CIP-30 wallet installed");
+  }
+  const choice = installed.find((w) => w.id === preferred) ?? installed[0];
+  return BrowserWallet.enable(choice.id);
+}
 ```
 
-### Get Wallet Info
+### Show Wallet Info
 
 ```typescript
-// Get all addresses
-const usedAddresses = await wallet.getUsedAddressesBech32();
-const changeAddress = await wallet.getChangeAddressBech32();
-const stakeAddresses = await wallet.getRewardAddressesBech32();
+import { BrowserWallet } from "@meshsdk/wallet";
 
-console.log('Payment address:', usedAddresses[0]);
-console.log('Change address:', changeAddress);
-console.log('Stake address:', stakeAddresses[0]);
+const wallet = await BrowserWallet.enable("eternl");
 
-// Get balance
-const balance = await wallet.getBalanceMesh();
-const adaBalance = balance.find(a => a.unit === 'lovelace');
-console.log('ADA Balance:', Number(adaBalance?.quantity || 0) / 1_000_000);
-
-// Get UTxOs
-const utxos = await wallet.getUtxosMesh();
-console.log('UTxO count:', utxos.length);
-```
-
-### Build and Sign Transaction
-
-```typescript
-import { MeshTxBuilder } from '@meshsdk/transaction';
-
-// Get wallet data
-const utxos = await wallet.getUtxosMesh();
-const changeAddress = await wallet.getChangeAddressBech32();
-
-// Build transaction
-const txBuilder = new MeshTxBuilder();
-const unsignedTx = await txBuilder
-  .txOut('addr_test1qp...', [{ unit: 'lovelace', quantity: '5000000' }])
-  .changeAddress(changeAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-
-// Sign with browser wallet
-const signedTx = await wallet.signTxReturnFullTx(unsignedTx);
-
-// Submit
-const txHash = await wallet.submitTx(signedTx);
-console.log('Transaction submitted:', txHash);
-```
-
-### Sign Data (CIP-8 Authentication)
-
-```typescript
-// Sign a message for authentication
-const address = await wallet.getChangeAddressBech32();
-const message = 'Sign in to MyDApp at ' + new Date().toISOString();
-
-const signature = await wallet.signData(address, message);
-
-console.log('Signature:', signature);
-// { key: 'a401...', signature: '845846...' }
-
-// Send signature to backend for verification
-await fetch('/api/authenticate', {
-  method: 'POST',
-  body: JSON.stringify({ address, message, signature }),
-});
-```
-
-### Connect with CIP Extensions
-
-```typescript
-// Connect with governance extension (CIP-95)
-const wallet = await MeshCardanoBrowserWallet.enable('eternl', [
-  { cip: 95 }
+const [networkId, address, stake, lovelace, assets] = await Promise.all([
+  wallet.getNetworkId(),
+  wallet.getChangeAddress(),
+  wallet.getRewardAddresses(),
+  wallet.getLovelace(),
+  wallet.getAssets(),
 ]);
 
-// Now governance methods are available (if wallet supports)
-```
-
----
-
-## Headless Wallet
-
-### Create from Mnemonic
-
-```typescript
-import { MeshCardanoHeadlessWallet } from '@meshsdk/wallet';
-import { BlockfrostProvider } from '@meshsdk/core';
-
-const provider = new BlockfrostProvider('your-api-key');
-
-// 24-word mnemonic
-const mnemonic = [
-  'abandon', 'beauty', 'clever', 'double', 'energy', 'favorite',
-  'garden', 'humble', 'ivory', 'jungle', 'kitchen', 'liberty',
-  'monkey', 'noble', 'orange', 'puzzle', 'quantum', 'ribbon',
-  'sunset', 'travel', 'useful', 'violin', 'window', 'yellow'
-];
-
-const wallet = await MeshCardanoHeadlessWallet.fromMnemonic({
-  mnemonic,
-  networkId: 0,  // Testnet
-  walletAddressType: 'Base',
-  fetcher: provider,
-  submitter: provider,
-});
-
-const address = await wallet.getChangeAddressBech32();
-console.log('Wallet address:', address);
-```
-
-### Create with BIP39 Password
-
-```typescript
-// Add extra security with BIP39 password
-const wallet = await MeshCardanoHeadlessWallet.fromMnemonic({
-  mnemonic,
-  password: 'my-secret-passphrase',  // Extra security
-  networkId: 1,  // Mainnet
-  walletAddressType: 'Base',
-  fetcher: provider,
-  submitter: provider,
+console.log({
+  network: networkId === 1 ? "mainnet" : "testnet",
+  address, // addr1... / addr_test1...
+  stakeAddress: stake[0], // stake1... / stake_test1...
+  ada: Number(lovelace) / 1_000_000,
+  tokens: assets.map((a) => `${a.quantity} x ${a.policyId}.${a.assetName}`),
 });
 ```
 
-### Create Enterprise Wallet (No Staking)
+### Connect and Send ADA
 
 ```typescript
-// Enterprise address - no staking capabilities
-const wallet = await MeshCardanoHeadlessWallet.fromMnemonic({
-  mnemonic,
-  networkId: 0,
-  walletAddressType: 'Enterprise',  // No stake key
-  fetcher: provider,
-  submitter: provider,
-});
-```
+import { BlockfrostProvider, BrowserWallet, output, TxBuilder, TxError } from "@meshsdk/core";
 
-### Server-Side Transaction
+const provider = new BlockfrostProvider("<BLOCKFROST_PREPROD_KEY>");
+const builder = new TxBuilder({ network: "preprod", provider });
 
-```typescript
-import { MeshTxBuilder } from '@meshsdk/transaction';
+export async function sendAda(walletId: string, to: string, ada: number) {
+  const wallet = await BrowserWallet.enable(walletId);
+  if ((await wallet.getNetworkId()) !== 0) {
+    throw new Error("Switch the wallet to a testnet");
+  }
 
-const wallet = await MeshCardanoHeadlessWallet.fromMnemonic({...});
+  const built = await builder.build(
+    output({ address: to, value: { lovelace: BigInt(Math.round(ada * 1_000_000)) } }),
+    { payer: wallet }, // UTxOs and change address read from the wallet
+  );
 
-// Get wallet data
-const utxos = await wallet.getUtxosMesh();
-const changeAddress = await wallet.getChangeAddressBech32();
-
-// Build transaction
-const txBuilder = new MeshTxBuilder({
-  fetcher: provider,
-  submitter: provider,
-  evaluator: provider,
-});
-
-const unsignedTx = await txBuilder
-  .txOut(recipientAddress, [{ unit: 'lovelace', quantity: '10000000' }])
-  .changeAddress(changeAddress)
-  .selectUtxosFrom(utxos)
-  .complete();
-
-// Sign and submit (all server-side)
-const signedTx = await wallet.signTxReturnFullTx(unsignedTx);
-const txHash = await wallet.submitTx(signedTx);
-
-console.log('TX submitted:', txHash);
-```
-
-### Create from BIP32 Root Key
-
-```typescript
-// From bech32-encoded root key
-const wallet = await MeshCardanoHeadlessWallet.fromBip32Root({
-  bech32: 'xprv1...',  // BIP32 root private key
-  networkId: 0,
-  walletAddressType: 'Base',
-  fetcher: provider,
-  submitter: provider,
-});
-
-// Or from hex
-const wallet = await MeshCardanoHeadlessWallet.fromBip32RootHex({
-  hex: 'a4b2c3...',  // BIP32 root private key hex
-  networkId: 0,
-  walletAddressType: 'Base',
-  fetcher: provider,
-  submitter: provider,
-});
-```
-
----
-
-## Signing Patterns
-
-### Multi-Signature Transaction
-
-```typescript
-// Build transaction requiring multiple signers
-const txBuilder = new MeshTxBuilder();
-const unsignedTx = await txBuilder
-  .txOut(recipient, amount)
-  .requiredSignerHash(signer1PubKeyHash)
-  .requiredSignerHash(signer2PubKeyHash)
-  .changeAddress(changeAddr)
-  .selectUtxosFrom(utxos)
-  .complete();
-
-// Signer 1 signs partially
-const partialSig1 = await wallet1.signTxReturnFullTx(unsignedTx, true);
-
-// Signer 2 signs
-const fullySigned = await wallet2.signTxReturnFullTx(partialSig1, true);
-
-// Submit
-const txHash = await wallet1.submitTx(fullySigned);
-```
-
-### Low-Level Signing with CardanoSigner
-
-```typescript
-import { CardanoSigner } from '@meshsdk/wallet';
-import { InMemoryBip32 } from '@meshsdk/wallet';
-
-// Create BIP32 instance
-const bip32 = await InMemoryBip32.fromMnemonic(mnemonic);
-
-// Get signer for payment key
-const paymentSigner = await bip32.getSigner("m/1852'/1815'/0'/0/0");
-
-// Sign transaction
-const signedTx = await CardanoSigner.signTx(
-  unsignedTxHex,
-  [paymentSigner],
-  true  // Return full transaction
-);
-```
-
-### Sign Data with Specific Key
-
-```typescript
-import { CardanoSigner, InMemoryBip32 } from '@meshsdk/wallet';
-import { Cardano } from '@cardano-sdk/core';
-
-const bip32 = await InMemoryBip32.fromMnemonic(mnemonic);
-const signer = await bip32.getSigner("m/1852'/1815'/0'/0/0");
-
-// Get address hex
-const address = Cardano.Address.fromBech32('addr_test1...');
-const addressHex = address.toBytes();
-
-// Sign data
-const signature = await CardanoSigner.signData(
-  'Hello Cardano!',
-  addressHex,
-  signer
-);
-```
-
----
-
-## Integration Patterns
-
-### React Hook for Wallet Connection
-
-```typescript
-import { useState, useCallback } from 'react';
-import { MeshCardanoBrowserWallet } from '@meshsdk/wallet';
-
-function useWallet() {
-  const [wallet, setWallet] = useState<MeshCardanoBrowserWallet | null>(null);
-  const [connected, setConnected] = useState(false);
-  const [address, setAddress] = useState<string>('');
-
-  const connect = useCallback(async (walletName: string) => {
-    try {
-      const w = await MeshCardanoBrowserWallet.enable(walletName);
-      const addr = await w.getChangeAddressBech32();
-      setWallet(w);
-      setAddress(addr);
-      setConnected(true);
-    } catch (error) {
-      console.error('Failed to connect:', error);
-    }
-  }, []);
-
-  const disconnect = useCallback(() => {
-    setWallet(null);
-    setAddress('');
-    setConnected(false);
-  }, []);
-
-  return { wallet, connected, address, connect, disconnect };
+  try {
+    await built.sign(); // the wallet pops up; the payer signs
+    await built.submit({ submitter: wallet }); // the wallet submits
+  } catch (error) {
+    if (TxError.is(error, "SIGN_DECLINED")) return undefined; // user cancelled
+    throw error;
+  }
+  return built.txHash;
 }
 ```
 
-### Express.js Endpoint with Headless Wallet
+To sign a transaction built elsewhere (CBOR hex), call the wallet directly:
 
 ```typescript
-import express from 'express';
-import { MeshCardanoHeadlessWallet } from '@meshsdk/wallet';
-import { MeshTxBuilder, BlockfrostProvider } from '@meshsdk/core';
+import { BrowserWallet } from "@meshsdk/wallet";
 
-const app = express();
-const provider = new BlockfrostProvider(process.env.BLOCKFROST_KEY!);
+declare const unsignedTx: string;
+const wallet = await BrowserWallet.enable("eternl");
+const signedTx = await wallet.signTx(unsignedTx); // full tx
+const txHash = await wallet.submitTx(signedTx);
+```
 
-// Initialize wallet once at startup
-let wallet: MeshCardanoHeadlessWallet;
+### Raw CIP-30 Data
 
-async function initWallet() {
-  wallet = await MeshCardanoHeadlessWallet.fromMnemonic({
-    mnemonic: process.env.WALLET_MNEMONIC!.split(' '),
-    networkId: 0,
-    walletAddressType: 'Base',
-    fetcher: provider,
-    submitter: provider,
+When a library expects the CIP-30 wire formats, read them from `walletInstance` instead of converting Mesh values back:
+
+```typescript
+import { BrowserWallet } from "@meshsdk/wallet";
+
+const wallet = await BrowserWallet.enable("eternl");
+const api = wallet.walletInstance; // the extension's CIP-30 api
+
+const utxosCbor = (await api.getUtxos()) ?? []; // TransactionUnspentOutput CBOR hex
+const changeHex = await api.getChangeAddress(); // address bytes, hex
+const witnessSet = await api.signTx("<tx cbor>", true); // CIP-30 signTx: witness set only
+```
+
+---
+
+## Prove Wallet Ownership (CIP-8)
+
+Server issues a nonce, the wallet signs it with `signData(payload, address)`, the server verifies with `checkSignature(payload, signature, address)`. Both helpers are exported by `@meshsdk/core`.
+
+Client:
+
+```typescript
+import { BrowserWallet } from "@meshsdk/core";
+
+export async function signIn(walletId: string) {
+  const wallet = await BrowserWallet.enable(walletId);
+  const address = (await wallet.getUsedAddresses())[0] ?? (await wallet.getChangeAddress());
+
+  const { nonce } = await fetch("/api/auth/nonce", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ address }),
+  }).then((r) => r.json() as Promise<{ nonce: string }>);
+
+  const signature = await wallet.signData(nonce, address); // payload first
+  return fetch("/api/auth/verify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ address, signature }), // send the whole { signature, key }
   });
 }
-
-app.post('/api/send', async (req, res) => {
-  const { recipient, amount } = req.body;
-
-  const utxos = await wallet.getUtxosMesh();
-  const changeAddress = await wallet.getChangeAddressBech32();
-
-  const txBuilder = new MeshTxBuilder({ fetcher: provider, submitter: provider });
-  const unsignedTx = await txBuilder
-    .txOut(recipient, [{ unit: 'lovelace', quantity: amount }])
-    .changeAddress(changeAddress)
-    .selectUtxosFrom(utxos)
-    .complete();
-
-  const signedTx = await wallet.signTxReturnFullTx(unsignedTx);
-  const txHash = await wallet.submitTx(signedTx);
-
-  res.json({ txHash });
-});
-
-initWallet().then(() => app.listen(3000));
 ```
 
-### Verify CIP-8 Signature
+Server:
 
 ```typescript
-import { CoseSign1 } from '@meshsdk/wallet';
+import { checkSignature, generateNonce, type DataSignature } from "@meshsdk/core";
 
-function verifySignature(
-  message: string,
-  signature: { key: string; signature: string },
-  expectedAddress: string
-): boolean {
-  try {
-    const coseSign1 = CoseSign1.fromCbor(signature.signature);
+const nonces = new Map<string, { nonce: string; expires: number }>(); // use a database in production
 
-    // Verify the signature is valid
-    const isValid = coseSign1.verifySignature();
+export function issueNonce(address: string): string {
+  const nonce = generateNonce("Sign in to MyApp: ");
+  nonces.set(address, { nonce, expires: Date.now() + 5 * 60_000 });
+  return nonce;
+}
 
-    // Verify the address matches
-    const signedAddress = coseSign1.getAddress().toString('hex');
-    // Compare with expected address
-
-    return isValid;
-  } catch (error) {
-    return false;
-  }
+export async function verify(address: string, signature: DataSignature): Promise<boolean> {
+  const stored = nonces.get(address);
+  nonces.delete(address); // one use only, valid or not
+  if (!stored || Date.now() > stored.expires) return false;
+  return checkSignature(stored.nonce, signature, address);
 }
 ```
 
-### Wallet with Custom Provider
+A `MeshWallet` signs the same way: `await wallet.signData(nonce, address)`, where `address` is its base, enterprise or reward address.
+
+---
+
+## Server Wallet
+
+### From a Mnemonic, Sending a Payment
 
 ```typescript
-import { MeshCardanoHeadlessWallet } from '@meshsdk/wallet';
+import { BlockfrostProvider, MeshWallet, output, TxBuilder } from "@meshsdk/core";
 
-// Custom fetcher implementation
-const customFetcher = {
-  async fetchAddressUTxOs(address: string) {
-    // Your custom implementation
-    return [];
-  },
-  async fetchUTxOs(txHash: string) {
-    // Your custom implementation
-    return [];
-  },
-  // ... other IFetcher methods
-};
+const provider = new BlockfrostProvider(process.env.BLOCKFROST_KEY!);
+const builder = new TxBuilder({ network: "preprod", provider });
 
-// Custom submitter
-const customSubmitter = {
-  async submitTx(tx: string) {
-    // Your custom implementation
-    return 'tx-hash';
-  },
-};
-
-const wallet = await MeshCardanoHeadlessWallet.fromMnemonic({
-  mnemonic,
+const treasury = new MeshWallet({
   networkId: 0,
-  walletAddressType: 'Base',
-  fetcher: customFetcher,
-  submitter: customSubmitter,
+  fetcher: provider,
+  submitter: provider,
+  key: { type: "mnemonic", words: process.env.TREASURY_MNEMONIC!.split(" ") },
 });
+await treasury.init();
+
+export async function payout(to: string, lovelace: bigint) {
+  const built = await builder.build(output({ address: to, value: { lovelace } }), {
+    payer: treasury,
+  });
+  await built.sign(); // the payer (a MeshWallet) signs in-process
+  await built.submit(); // through the builder's provider
+  await built.awaitInclusion();
+  return built.txHash;
+}
 ```
+
+Keep the mnemonic out of source: read it from the environment or a secret manager.
+
+### From cardano-cli Keys or a Root Key
+
+```typescript
+import { BlockfrostProvider, MeshWallet } from "@meshsdk/core";
+
+const provider = new BlockfrostProvider(process.env.BLOCKFROST_KEY!);
+
+// cborHex of payment.skey / stake.skey (starts with 5820)
+const cliWallet = new MeshWallet({
+  networkId: 0,
+  fetcher: provider,
+  submitter: provider,
+  key: { type: "cli", payment: process.env.PAYMENT_SKEY!, stake: process.env.STAKE_SKEY },
+});
+await cliWallet.init();
+
+// Root private key, bech32 xprv1...
+const rootWallet = new MeshWallet({
+  networkId: 0,
+  fetcher: provider,
+  submitter: provider,
+  key: { type: "root", bech32: process.env.ROOT_XPRV! },
+});
+await rootWallet.init();
+```
+
+With a payment key only (no `stake`), the funds usually sit at the enterprise address: see [Enterprise Address](#enterprise-address).
+
+### Read-Only Wallet
+
+```typescript
+import { BlockfrostProvider, MeshWallet } from "@meshsdk/core";
+
+const provider = new BlockfrostProvider(process.env.BLOCKFROST_KEY!);
+const watch = new MeshWallet({
+  networkId: 0,
+  fetcher: provider,
+  key: { type: "address", address: "addr_test1qpvx0sacufuypa2k4sngk7q40zc5c4npl337uusdh64kv0uafhxhu32dys6pvn6wlw8dav6cmp4pmtv7cc3yel9uu0nq93swx9" },
+});
+await watch.init();
+
+const balance = await watch.getBalance(); // works
+// await watch.signTx(tx) throws "[MeshWallet] Read only wallet does not support signing data."
+```
+
+### Generate a New Wallet
+
+```typescript
+import { MeshWallet } from "@meshsdk/core";
+
+const words = MeshWallet.brew() as string[]; // 24 words
+const fresh = new MeshWallet({ networkId: 0, key: { type: "mnemonic", words } });
+await fresh.init();
+console.log(await fresh.getChangeAddress()); // fund this address from a faucet
+```
+
+### Several Accounts from One Mnemonic
+
+```typescript
+import { MeshWallet } from "@meshsdk/core";
+
+const words = process.env.MNEMONIC!.split(" ");
+const accounts = await Promise.all(
+  [0, 1, 2].map(async (accountIndex) => {
+    const w = new MeshWallet({ networkId: 0, key: { type: "mnemonic", words }, accountIndex });
+    await w.init();
+    return { accountIndex, address: await w.getChangeAddress() };
+  }),
+);
+```
+
+---
+
+## Enterprise Address
+
+An enterprise address has a payment key and no stake key. `MeshWallet` methods take `"enterprise"`:
+
+```typescript
+import { BlockfrostProvider, MeshWallet, output, TxBuilder } from "@meshsdk/core";
+
+const provider = new BlockfrostProvider(process.env.BLOCKFROST_KEY!);
+const builder = new TxBuilder({ network: "preprod", provider });
+const wallet = new MeshWallet({
+  networkId: 0,
+  fetcher: provider,
+  submitter: provider,
+  key: { type: "cli", payment: process.env.PAYMENT_SKEY! },
+});
+await wallet.init();
+
+const changeAddress = await wallet.getChangeAddress("enterprise");
+const utxos = await wallet.getUtxos("enterprise");
+
+// `payer: wallet` reads the base address; give the enterprise address and UTxOs instead
+const built = await builder.build(
+  output({ address: "addr_test1...", value: { lovelace: 2_000_000n } }),
+  { payer: { changeAddress, utxos } },
+);
+await built.sign({ signers: wallet }); // same payment key signs
+await built.submit();
+```
+
+`wallet.getAddresses().enterpriseAddressBech32` gives the same address synchronously after `init()`.
+
+---
+
+## Multi-Signature Witnesses
+
+### Several Signers in One Program
+
+```typescript
+import { BlockfrostProvider, BrowserWallet, guard, MeshWallet, output, TxBuilder } from "@meshsdk/core";
+
+const provider = new BlockfrostProvider("<BLOCKFROST_KEY>");
+const builder = new TxBuilder({ network: "preprod", provider });
+
+const user = await BrowserWallet.enable("eternl");
+const cosigner = new MeshWallet({
+  networkId: 0,
+  key: { type: "mnemonic", words: process.env.COSIGNER_MNEMONIC!.split(" ") },
+});
+await cosigner.init();
+
+const built = await builder.build(
+  [
+    output({ address: "addr_test1...", value: { lovelace: 5_000_000n } }),
+    guard.pubKey({ address: await cosigner.getChangeAddress() }), // cosigner must sign
+  ],
+  { payer: user },
+);
+await built.sign({ signers: [user, cosigner], partial: false }); // MISSING_SIGNATURES if any key is missing
+console.log(built.missing); // [] once every key signed
+await built.submit({ submitter: user });
+```
+
+### Signers in Different Programs
+
+Hand over `built.partialTx`; the other party returns a signed transaction or a witness set, and `addWitnesses()` takes either.
+
+```typescript
+import { BlockfrostProvider, BrowserWallet, output, TxBuilder } from "@meshsdk/core";
+
+declare function sendToPartner(tx: string): Promise<string>;
+const provider = new BlockfrostProvider("<BLOCKFROST_KEY>");
+const builder = new TxBuilder({ network: "preprod", provider });
+const wallet = await BrowserWallet.enable("eternl");
+
+const built = await builder.build(
+  output({ address: "addr_test1...", value: { lovelace: 5_000_000n } }),
+  { payer: wallet },
+);
+await built.sign(); // this wallet's signature
+const fromPartner = await sendToPartner(built.partialTx); // partner: await theirWallet.signTx(tx, true)
+await built.addWitnesses(fromPartner);
+await built.submit();
+```
+
+### Without TxBuilder
+
+Each party adds its signature with `partialSign = true`; the full transaction passes from one to the next:
+
+```typescript
+import { BrowserWallet, MeshWallet } from "@meshsdk/core";
+
+declare const unsignedTx: string;
+const userWallet = await BrowserWallet.enable("eternl");
+const serverWallet = new MeshWallet({
+  networkId: 0,
+  key: { type: "mnemonic", words: process.env.SERVER_MNEMONIC!.split(" ") },
+});
+await serverWallet.init();
+
+const signedByUser = await userWallet.signTx(unsignedTx, true);
+const signedByBoth = await serverWallet.signTx(signedByUser, true); // true: signatures already present
+const txHash = await userWallet.submitTx(signedByBoth);
+```
+
+To collect witness sets separately, use `wallet.signTx(tx, true, false)` (browser or Mesh wallet) or `meshWallet.signTxWitnesses(tx, keyHashes)` to sign with chosen keys only, then merge with `built.addWitnesses(witnessSet)`.
+
+---
+
+## React
+
+`@meshsdk/react@2.0.0-beta.2` (the current `latest`) depends on `@meshsdk/wallet@2.0.0-beta.5`: `useWallet().wallet` is the beta browser wallet, with the beta method names (`getChangeAddressBech32()`, `signData(address, payload)`...). Until a React release built on `@meshsdk/wallet@2.0.0` is out, either code against the beta names inside React components, or hold a 2.0 `BrowserWallet` yourself:
+
+```tsx
+import { useState } from "react";
+import { BrowserWallet } from "@meshsdk/core";
+
+export function useBrowserWallet() {
+  const [wallet, setWallet] = useState<BrowserWallet | null>(null);
+  const [error, setError] = useState<Error | null>(null);
+
+  async function connect(id: string) {
+    try {
+      setWallet(await BrowserWallet.enable(id));
+      setError(null);
+    } catch (e) {
+      setError(e as Error);
+    }
+  }
+
+  return { wallet, error, connect, disconnect: () => setWallet(null) };
+}
+```
+
+Mark components that call `BrowserWallet` as client-only (`"use client"` in Next.js app router, or `dynamic(..., { ssr: false })`).
